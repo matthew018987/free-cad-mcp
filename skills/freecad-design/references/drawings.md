@@ -49,9 +49,13 @@ every regeneration**: the way to make additions to a generated sheet last.
   `view` defaults to the one looking along a hole's axis; `type` Distance,
   DistanceX/Y, Radius, Diameter. Each added dimension is verified against the
   true model distance ("verified ✓ 60.000") or removed; a dimension whose ends
-  are not parallel to the view (iso) is refused unless you give `text`. It is
-  placed outside the outline; `x`/`y` (offset from the view centre, paper mm)
-  override.
+  are not parallel to the view (iso) is refused unless you give `text`. Two
+  parallel faces are dimensioned square to each other (plane to plane): by
+  default DistanceX/Y as their normal lies in the view (an aligned Distance
+  when it is neither), anchored where the faces end nearest the dimension; a
+  view that does not see them edge-on is refused, naming the ones that do. It
+  is placed outside the outline; `x`/`y` (offset from the view centre, paper
+  mm) override.
 - `add_hole_callout {a, view?, text?}`, `add_note {text, x, y, size, align}`
   (x, y = text centre in page mm; `align:"left"` = start of the baseline),
   `append_note {text}` (a numbered line in the NOTES block), `set_title
