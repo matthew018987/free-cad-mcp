@@ -1,0 +1,60 @@
+{
+  "parts": {
+    "Housing": {
+      "datums": {"A": "Housing.face(-Z)", "B": "Housing.holes(d=22)", "I": "Housing.face(+X)", "C": "Housing",
+                 "D": "Housing.face(+Y, at=99)"},
+      "general": "ISO 2768-f",
+      "tolerances": [
+        {"id": "A-flat", "type": "flatness", "feature": "Housing.datum(A)", "tol": 0.02},
+        {"id": "size-plane", "type": "size", "feature": "Housing.face(+X)", "tol": "±0.1"},
+        {"id": "env-plane", "type": "size", "feature": "Housing.face(-X)", "tol": "±0.1", "envelope": true},
+        {"id": "flat-hole", "type": "flatness", "feature": "Housing.holes(d=4.2)", "tol": 0.02},
+        {"id": "flat-datum", "type": "flatness", "feature": "Housing.face(+Y)", "tol": 0.02, "datums": "A"},
+        {"id": "perp-none", "type": "perpendicularity", "feature": "Housing.face(+X)", "tol": 0.05},
+        {"id": "pos-free", "type": "position", "feature": "Housing.holes(d=4.2)", "tol": 0.3},
+        {"id": "par-E", "type": "parallelism", "feature": "Housing.face(+Z)", "tol": 0.05, "datums": "E"},
+        {"id": "runout-plane", "type": "circular_runout", "feature": "Housing.holes(d=22)", "tol": 0.02, "datums": "A"},
+        {"id": "mod-plane", "type": "position", "feature": "Housing.holes(d=4.2)", "tol": 0.2, "datums": "A(M) B"},
+        {"id": "self", "type": "perpendicularity", "feature": "Housing.datum(B)", "tol": 0.02, "datums": "B"},
+        {"id": "mmc-flat", "type": "flatness", "feature": "Housing.face(+Y)", "tol": 0.05, "material": "M"},
+        {"id": "proj-par", "type": "parallelism", "feature": "Housing.face(+Z, at=-8)", "tol": 0.05, "datums": "A",
+         "projected": 5},
+        {"id": "around", "type": "flatness", "feature": "Housing.face(-X)", "tol": 0.05, "all_around": true},
+        {"id": "dia-plane", "type": "perpendicularity", "feature": "Housing.face(-Y)", "tol": 0.05, "datums": "A",
+         "zone": "dia"},
+        {"id": "hier-flat", "type": "flatness", "feature": "Housing.face(+Z)", "tol": 0.1},
+        {"id": "dup", "type": "surface", "feature": "Housing.face(-Y)", "ra": 2.0},
+        {"id": "dup", "type": "surface", "feature": "Housing.face(+Y)", "ra": 3.2},
+        {"id": "seat-Ra", "type": "surface", "feature": "Housing.datum(B)", "ra": 3.2},
+        {"id": "big-pos", "type": "position", "feature": "Housing.holes(d=4.2)", "tol": 5, "datums": "A B"},
+        {"id": "bad-type", "type": "flatnes", "feature": "Housing.face(+Z)", "tol": 0.1},
+        {"id": "no-feature", "type": "flatness", "feature": "Housing.holes(d=99)", "tol": 0.1},
+        {"id": "other-part", "type": "flatness", "feature": "Cover.face(+Z)", "tol": 0.1},
+        {"id": "edge", "type": "straightness", "feature": "Housing.Edge1", "tol": 0.1},
+        {"id": "step-class", "type": "size", "between": ["Housing.face(+Z)", "Housing.face(+Z, at=-8)"], "class": "H7"},
+        {"id": "slanted", "type": "size", "between": ["Housing.face(+Z)", "Housing.face(+X)"], "tol": "±0.1"}
+      ]
+    },
+    "Cover": {
+      "datums": {"A": "Cover.face(-Z)"},
+      "tolerances": [
+        {"id": "hole-h", "type": "size", "feature": "Cover.holes(d=5.5)", "class": "h12"},
+        {"id": "joint", "type": "position", "feature": "Cover.holes(d=5.5)", "tol": 0.8, "material": "M", "datums": "A"},
+        {"id": "pos-plane-mmc", "type": "position", "feature": "Cover.face(+Z)", "tol": 0.1, "material": "M",
+         "datums": "A"}
+      ]
+    },
+    "Shaft": {
+      "datums": {"A": "Shaft.bosses(d=12)"},
+      "tolerances": [{"id": "seat", "type": "size", "feature": "Shaft.bosses(d=12)", "class": "k5"}]
+    },
+    "Bearing": {
+      "datums": {"A": "Bearing.face(-Z)"},
+      "tolerances": [{"id": "flat", "type": "flatness", "feature": "Bearing.face(-Z)", "tol": 0.01}]
+    },
+    "Housng": {
+      "tolerances": [{"id": "x", "type": "flatness", "feature": "Housng.face(+Z)", "tol": 0.1}]
+    }
+  },
+  "stack": {}
+}

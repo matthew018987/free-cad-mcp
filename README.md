@@ -88,9 +88,9 @@ the design playbook (the `guide` tool serves the same text).
 | `create_project` | Scaffold `project.json`, `params.json`, `model.py` (suited to the process), `requirements.md`, `checks.json` |
 | `list_projects` | Projects and loose `.FCStd` files under the home |
 | `read_file` / `write_file` / `edit_file` | Text files, every overwrite backed up; `write_file(encoding="base64")` copies vendor STEP/STL/PDF/images into `refs/` |
-| `build` | Run `model.py` → `build/<name>.FCStd` plus the build report (features, holes, sketches, mass, Δ, `checks.json` ✓/✗) and a render |
+| `build` | Run `model.py` → `build/<name>.FCStd` plus the build report (features, holes, sketches, mass, Δ, `checks.json` and `tolerances.json` ✓/✗) and a render |
 | `run_script` | FreeCAD Python against any document; `save="revision"` never touches the original |
-| `inspect` | Summary, geometry index, detected holes, sketches, parameters and edits made in the FreeCAD GUI (FCStd, STEP, IGES, BREP, STL, OBJ) |
+| `inspect` | Summary, geometry index, detected holes, sketches, parameters, edits made in the FreeCAD GUI, and the resolved `tolerances.json` (FCStd, STEP, IGES, BREP, STL, OBJ) |
 | `render` | Labelled grid of views; shaded, x-ray or drawing style; sections; highlighting |
 | `measure` | Distances, angles, coaxiality and radial gaps, hole spacing, wall thickness, pattern alignment, frames |
 | `check_fit` | Interference, contact and clearance for every pair of parts |
@@ -184,6 +184,7 @@ server/                  the MCP server and the FreeCAD workers
   fea.py                 FEA: gmsh mesh, CalculiX solve, results
   standards.py           ISO tables
   tolerancing.py         GD&T rules and symbols, tolerance stack-ups, inspection list (stdlib)
+  scheme.py              tolerances.json resolved against the build
 freecad-addon/           MCP Reload addon and macro
 docs/                    design notes, packaged plugin README, images
 examples/                worked examples

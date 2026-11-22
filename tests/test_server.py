@@ -95,7 +95,8 @@ try:
     check("reference page 'checks'", fm.t_guide({"topic": "checks"}).startswith("# checks.json reference"))
     e = raises(fm.t_guide, {"topic": "wibble"})
     check("unknown topic is an error listing the valid topics", e and "no guide topic 'wibble'" in e
-          and "reference pages: checks, drawings, fclib, fea, processes, troubleshooting" in e and "⑧ Document" in e, e)
+          and "reference pages: checks, drawings, fclib, fea, processes, tolerancing, troubleshooting" in e
+          and "⑧ Document" in e, e)
 
     print("FreeCAD-not-found guidance")
     real_platform = sys.platform

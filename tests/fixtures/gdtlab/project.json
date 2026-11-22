@@ -1,0 +1,3 @@
+{"name": "gdtlab", "process": "cnc", "material": {"name": "6061-T6"},
+ "parts": {"Shaft": {"process": "turning"}},
+ "drawing": {"general_tolerance": "ISO 2768-m"}}

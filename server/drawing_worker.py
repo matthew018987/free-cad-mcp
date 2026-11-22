@@ -4149,6 +4149,7 @@ def main():
         resp = {"ok": True}
         if req["op"] not in OPS:
             raise DrawingError("unknown drawing op %r — %s" % (req["op"], ", ".join(OPS)))
+        an.DATUMS = (req.get("args") or {}).get("datums") or {}      # Part.datum(A), from tolerances.json
         resp.update(OPS[req["op"]](req.get("args") or {}))
     except (DrawingError, an.RefError, fc.FcError) as e:
         resp = {"ok": False, "error": str(e)}

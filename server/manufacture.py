@@ -910,8 +910,9 @@ def print_comp_text(comp, process, label, built=None):
                 else "machining", fix))
 
 
-def dfm(obj, process, project=None):
-    """Manufacturability findings for one part and process."""
+def dfm(obj, process, project=None, extra=None):
+    """Manufacturability findings for one part and process. extra: more findings to judge with them (the
+    tolerance capability of its tolerances.json scheme)."""
     process = norm_process(process)
     shape = an.global_shape(obj)
     bb = an.tight_bb(shape)
@@ -1098,6 +1099,7 @@ def dfm(obj, process, project=None):
                               an._pt(hs[0]["at"])))
     if process not in ("fdm", "sla", "cnc", "turning", "laser", "sheet"):
         F.append(_finding("error", "unknown process %r (fdm, sla, cnc, turning, laser, sheet)" % process))
+    F.extend(dict(f, where=f.get("where")) for f in extra or [])
     sev = [f["severity"] for f in F]
     out["verdict"] = "blocked" if "error" in sev else ("check" if "warn" in sev else "ok")
     return out

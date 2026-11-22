@@ -1828,7 +1828,7 @@ def _drawing_create(args, request_id):
     rev = _doc_rev(pdir, doc)
     res = run_gui_worker("create", {"doc": doc, "sheets": sheets, "project": proj, "rev": rev,
                                     "out_dir": os.path.join(pdir, "out", "drawings"),
-                                    "save_dir": os.path.join(pdir, "drawings")},
+                                    "save_dir": os.path.join(pdir, "drawings"), "datums": scheme_datums(pdir)},
                          timeout=int(args.get("timeout", 400)), request_id=request_id)
     content = as_content(res, return_image=args.get("return_image", True))      # raises on failure
     out_sheets = res.get("sheets") or []
@@ -1884,6 +1884,7 @@ def t_drawing(args, request_id=None):
         res = {"ok": False, "error": "edit did not run"}
         try:
             res = run_gui_worker("edit", {"doc": doc, "page": args.get("page"), "ops": args["ops"], "save_as": save_as,
+                                          "datums": scheme_datums(pdir),
                                           "export_name": re.sub(r"(?i)\.fcstd$", "", os.path.basename(save_as)),
                                           "out_dir": os.path.join(pdir or os.path.dirname(doc), "out", "drawings")},
                                  timeout=int(args.get("timeout", 300)), request_id=request_id)
@@ -1978,11 +1979,18 @@ def load_checks(pdir):
     return c if isinstance(c, list) else []
 
 
+def scheme_datums(pdir):
+    """{part: {letter: reference}} from the project's tolerances.json, for Part.datum(A) in drawing ops."""
+    raw = _read_json(os.path.join(pdir, tolerancing.SCHEME_FILE)) if pdir else None
+    return tolerancing.datum_refs(raw) if isinstance(raw, dict) else {}
+
+
 def inputs_sha1(pdir):
     """Fallback when the build does not report inputs_sha1: model.py, params.json, checks.json,
-    project.json, drawings.json (without the "_sheets" bookkeeping) and every file in refs/."""
+    project.json, drawings.json (without the "_sheets" bookkeeping), tolerances.json and every file in
+    refs/."""
     h = hashlib.sha1()
-    for fn in ("model.py", "params.json", "checks.json", "project.json", "drawings.json"):
+    for fn in ("model.py", "params.json", "checks.json", "project.json", "drawings.json", tolerancing.SCHEME_FILE):
         p = os.path.join(pdir, fn)
         if not os.path.isfile(p):
             continue
@@ -2202,7 +2210,8 @@ def _release_drawings(pdir, proj, data, rev, mode, parts, rel, tmpd, request_id,
         if not group:
             continue
         sheets = [dict(specs[lb]) for lb in group]
-        wargs = {"doc": data["fcstd"], "sheets": sheets, "project": proj, "rev": rev, "out_dir": tmpd}
+        wargs = {"doc": data["fcstd"], "sheets": sheets, "project": proj, "rev": rev, "out_dir": tmpd,
+                 "datums": scheme_datums(pdir)}
         if to_drawings:
             wargs["save_dir"] = ddir
         dres = run_gui_worker("create", wargs, timeout=600, request_id=request_id)
@@ -2516,7 +2525,7 @@ TOOLS = [
                                                      "(only after porting its edits into model.py)."},
          "adopt_gui_params": {"type": "boolean", "description": "If the build file was edited in the FreeCAD GUI, copy "
                               "Params-sheet edits into params.json and rebuild. Structural edits still block."},
-         "skip_checks": {"type": "boolean", "description": "Do not evaluate checks.json."},
+         "skip_checks": {"type": "boolean", "description": "Do not evaluate checks.json or tolerances.json."},
          "return_image": {"type": "boolean", "description": "Default true."},
          "timeout": {"type": "integer", "description": "Seconds. Default 300."}, "wait": _WAIT},
          ["project"])},
@@ -2542,10 +2551,13 @@ TOOLS = [
                     "through/blind with entry and bottom points), and a geometry index of every face "
                     "(plane normal/offset, cylinder radius/axis/concave). level=sketch: geometry and "
                     "constraints with values and expressions. level=params: spreadsheet values and every "
-                    "expression using them. Works on .FCStd, STEP, IGES and BREP.",
+                    "expression using them. level=tolerances (with project): tolerances.json resolved, every "
+                    "datum and entry with its feature, ✓/⚠/✗ and the rule behind each finding. Works on "
+                    ".FCStd, STEP, IGES and BREP.",
      "inputSchema": _obj({"doc": _DOC, "project": _PROJECT, "object": {"type": "string",
                                                                       "description": "Object label or name."},
-                          "level": {"type": "string", "enum": ["summary", "object", "sketch", "params", "changes"],
+                          "level": {"type": "string",
+                                    "enum": ["summary", "object", "sketch", "params", "changes", "tolerances"],
                                     "description": "changes = edits made to the build file outside model.py "
                                                    "(e.g. in the FreeCAD GUI) since the last build."},
                           "max_faces": {"type": "integer"}, "timeout": {"type": "integer"}})},

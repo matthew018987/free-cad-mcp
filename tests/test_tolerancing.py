@@ -441,18 +441,21 @@ check("joint report: hole, screw, T, the fixed split with Ⓟ, and the align che
 check("…bad clearance series and sizes are errors", "fine, normal or coarse" in err_of(T.joint, "M5", "tight")
       and "unknown metric size" in err_of(T.joint, "M7"))
 
-# what lookup_standard can print must point only at what the server does today: the tolerancing scheme
-# (tolerances.json), its checks, settings and tools arrive with M6.2 and later
-UNBUILT = ("tolerances.json", "_fit\"", "fastener_fit", "joint_fit", "general_surface", "stackup", "stack-up",
-           "inspect(level", "\"angle\"", "Part.datum")
+# what lookup_standard can print must point only at what the server does today: tolerances.json and its
+# build checks are built (M6.2); stack-ups and their checks arrive with M6.3
+UNBUILT = ("_fit\"", "fastener_fit", "joint_fit", "stackup", "stack-up")
 outputs = [T.gdt_card(n) for n in list(T.CHARACTERISTICS) + ["all", "size", "surface"]]
 outputs += [T.joint_report("M5", mount=m) for m in (None, "floating", "fixed")]
 outputs += [T.surface_report(s) for s in ["", "Ra 0.8", "Rz 6.3"] + sorted(S.CAPABILITY)]
 outputs += [S.general_tolerance_report("ISO 2768-mK", 40), S.general_tolerance_report("ISO 2768-2 K"),
             S.bearing_report("608")]
 leaks = [(u, o.splitlines()[0]) for o in outputs for u in UNBUILT if u in o]
-check("lookup outputs (%d) mention nothing that is not built yet: no tolerances.json, fit checks, settings or "
-      "tools from later milestones" % len(outputs), not leaks, leaks)
+check("lookup outputs (%d) mention nothing that is not built yet: no stack-ups or their checks (M6.3)" % len(outputs),
+      not leaks, leaks)
+check("…and the GD&T cards say where a requirement is written: tolerances.json, with a feature it applies to",
+      all("tolerances.json" in T.gdt_card(n) for n in list(T.CHARACTERISTICS) + ["all"])
+      and '"type": "flatness", "feature": "Part.face(+Z)"' in T.gdt_card("flatness")
+      and '"datums": "A"' in T.gdt_card("position") and '"datums"' not in T.gdt_card("flatness"), T.gdt_card("flatness"))
 
 # ------------------------------------------------------------------------------------------- inspection
 print("inspection list and balloons")
@@ -485,6 +488,63 @@ check("the CSV: a byte-order mark, the header, one row per balloon in order, the
       text.startswith("﻿") and tuple(parsed[0]) == T.INSPECTION_COLUMNS and [r[0] for r in parsed[1:]] ==
       ["1", "2", "3", "4", "5"] and parsed[3][2] == "⌖ ⌀0.25 Ⓟ6 | A | B" and parsed[2][4:6] == ["22", "22.021"]
       and all(r[-3:] == ["", "", ""] for r in parsed[1:]), parsed)
+
+# ------------------------------------------------------------------------------------------- tolerances.json
+print("tolerances.json: reading, general requirements, capability")
+sch = T.load_scheme({"parts": {
+    "Housing": {"datums": {"A": "Housing.face(-Z)", "I": "Housing.face(+X)", "B": "Housing.datum(A)", "C": ""},
+                "tolerances": [{"id": "A-flat", "type": "flatness", "feature": "Housing.face(-Z)", "tol": 0.02},
+                               {"id": "bad", "type": "flatnes", "feature": "Housing.face(-Z)", "tol": 0.02},
+                               {"type": "size"}],
+                "general": 1},
+    "Cover": "nope"}, "stack": {}})
+hp = sch["parts"]["Housing"]
+check("load_scheme: well-formed datums and entries are kept, the rest reported by field",
+      hp["datums"] == {"A": "Housing.face(-Z)"} and [e["id"] for e in hp["entries"]] == ["A-flat"]
+      and [b["id"] for b in hp["bad"]] == ["bad", "#3"] and "did you mean 'flatness'" in hp["bad"][0]["text"]
+      and sorted(set(f["rule"] for f in hp["problems"])) == ["datum-letter", "part"]
+      and sum(1 for f in hp["problems"] if f["rule"] == "datum-letter") == 3, hp)
+check("…a part that is not an object, and an unknown top-level key with its likely meaning",
+      sch["parts"]["Cover"]["problems"][0]["rule"] == "part"
+      and any("'stack'" in e and "did you mean 'stacks'" in e for e in sch["errors"]), sch["errors"])
+check("load_scheme of something that is not an object reports it", T.load_scheme([1])["errors"], "")
+check("datum_refs: Part.datum(A) lookups", T.datum_refs({"parts": {"P": {"datums": {"A": "P.face(-Z)"}}, "Q": {}}})
+      == {"P": {"A": "P.face(-Z)"}}, "")
+check("parse_ra: 'Ra 3.2', 1.6, '0.8 µm'; 'Rz 6.3' and 0 refused",
+      T.parse_ra("Ra 3.2") == 3.2 and T.parse_ra(1.6) == 1.6 and T.parse_ra("0.8 µm") == 0.8
+      and err_of(T.parse_ra, "Rz 6.3") and err_of(T.parse_ra, 0), "")
+check("general_spec: ISO 2768-mK and Ra 3.2 on cnc/turning, mK left as given, the part's own surface wins",
+      T.general_spec({}, "P", "cnc") == ("ISO 2768-mK", 3.2) and T.general_spec({}, "P", "fdm") == ("ISO 2768-m", None)
+      and T.general_spec({"drawing": {"general_tolerance": "ISO 2768-fH"}}, "P", "turning")[0] == "ISO 2768-fH"
+      and T.general_spec({"drawing": {"general_surface": "Ra 6.3"}, "parts": {"P": {"general_surface": "Ra 1.6"}}},
+                         "P", "cnc")[1] == 1.6, "")
+items = [{"entry": T.normalize({"id": "flat", "type": "flatness", "feature": "P.face(-Z)", "tol": 0.005}),
+          "feature": {"kind": "plane", "length": 60}, "nominal": None, "where": "face(-Z)"},
+         {"entry": T.normalize({"id": "fit", "type": "size", "feature": "P.holes(d=22)", "class": "H7"}),
+          "feature": {"kind": "hole", "size": 22}, "nominal": 22, "where": "Ø22 bore"},
+         {"entry": T.normalize({"id": "pos", "type": "position", "feature": "P.holes(d=5.5)", "tol": 0.2,
+                                "datums": "A"}), "feature": {"kind": "hole", "size": 5.5}, "nominal": None,
+          "where": "4× Ø5.5 holes"},
+         {"entry": T.normalize({"id": "len", "type": "size", "between": ["P.face(-Z)", "P.face(+Z)"], "tol": "±0.3"}),
+          "feature": {"kind": "width", "size": 30}, "nominal": 30, "where": "face(-Z) ↔ face(+Z)"},
+         {"entry": T.normalize({"id": "ra", "type": "surface", "feature": "P.face(+Z)", "ra": 0.4}),
+          "feature": {"kind": "plane"}, "nominal": None, "where": "face(+Z)"}]
+cf = T.capability_findings(items, "cnc", None, "ISO 2768-mK", 3.2)
+msg = "\n".join(f["severity"] + " " + f["message"] for f in cf)
+check("capability, cnc: flatness 0.005 over 60 needs grinding (warn); H7 is precision (info); ⌀0.2 and ±0.3 are "
+      "standard (no finding); Ra 0.4 needs grinding or lapping (warn)",
+      "warn flat ⏥ 0.005 on face(-Z): beyond typical CNC milling (0.01 per 100 mm at best): needs grinding or "
+      "lapping" in msg and "info fit ⌀22 H7 Ⓔ (+0.021/0) on Ø22 bore: tighter than typical CNC milling (IT8)" in msg
+      and "pos " not in msg and "len " not in msg and "warn ra √ Ra 0.4 on face(+Z): beyond typical CNC milling (Ra "
+      "0.8 at best): needs grinding or lapping" in msg, msg)
+check("…and the count: 4 of 5 tighter than ISO 2768-mK or Ra 3.2 (±0.3 at 30 mm is the general tolerance)",
+      "4 of 5 toleranced characteristics are tighter than the general tolerance ISO 2768-mK or the general surface "
+      "Ra 3.2" in msg, msg)
+cf2 = T.capability_findings(items[:1], "cnc", {"form": [0.001, 0.0005, "lapping"]}, "ISO 2768-mK", 3.2)
+cf3 = T.capability_findings(items[:1], "fdm", None, "ISO 2768-m", None)
+check("dfm.capability overrides the table; fdm: finer than it reaches (warn); an unknown process: nothing",
+      not any(f["code"] == "capability" for f in cf2) and "finer than FDM printing reaches" in cf3[0]["message"]
+      and cf3[0]["severity"] == "warn" and T.capability_findings(items, "moulding") == [], [cf2, cf3])
 
 # ------------------------------------------------------------------------------------------- over stdio
 print("lookup_standard over stdio")

@@ -866,10 +866,9 @@ CAPABILITY = {
 CAPABILITY_KINDS = ("linear", "position", "form", "orientation", "runout", "it", "ra")
 
 
-def capability(process, kind, value, length=None, table=None):
-    """How hard a requirement is for a process: ('standard' | 'precision' | 'special' | 'beyond', note).
-    value: ± mm (linear), zone mm (position, runout), mm (form, orientation; normalised to 100 mm by
-    length, floored at 25 mm), ISO 286 grade (it) or µm (ra). table: overrides (dfm.capability)."""
+def capability_rule(process, kind, table=None):
+    """(standard, finest at a premium, operation below that or None) for one process and kind, with the
+    project's dfm.capability overrides. ValueError for an unknown kind or process."""
     proc = str(process or "").strip().lower()
     rules = dict(CAPABILITY.get(proc) or {})
     if isinstance(table, dict):
@@ -880,7 +879,15 @@ def capability(process, kind, value, length=None, table=None):
         raise ValueError("capability kind %r: one of %s" % (kind, ", ".join(CAPABILITY_KINDS)))
     if kind not in rules:
         raise ValueError("no capability data for process %r (have %s)" % (process, ", ".join(sorted(CAPABILITY))))
-    std, fine, op = rules[kind]
+    return rules[kind]
+
+
+def capability(process, kind, value, length=None, table=None):
+    """How hard a requirement is for a process: ('standard' | 'precision' | 'special' | 'beyond', note).
+    value: ± mm (linear), zone mm (position, runout), mm (form, orientation; normalised to 100 mm by
+    length, floored at 25 mm), ISO 286 grade (it) or µm (ra). table: overrides (dfm.capability)."""
+    proc = str(process or "").strip().lower()
+    std, fine, op = capability_rule(proc, kind, table)
     v = float(value)
     if kind in ("form", "orientation") and length:
         v = v * 100.0 / max(float(length), 25.0)
