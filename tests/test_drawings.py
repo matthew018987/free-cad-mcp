@@ -188,7 +188,9 @@ fc.pad(body, fc.sketch(body, "XY", fc.rect(80, 50), name="Sk"), 10, name="Base")
 fc.pocket(body, fc.sketch(body, "XY", fc.rrect(60, 30, r=4), name="UnderSk"), 6, reverse=True, name="Under")
 """
 # a bore through the middle of both Z faces: the nearest point of the top face to the bottom face's centre is
-# on the bore's rim, so a dimension between the faces once ran there (31.953) and still said "verified ✓"
+# on the bore's rim, so a dimension between the faces once ran there (31.953) and still said "verified ✓".
+# A3 at 2:1, the Left view 6 mm right of the Front view: a vertical dimension added to the Front view by default
+# once went 8 mm right of its outline, inside the Left view, which hid its text
 HOUSING = """P = fc.params()
 body = fc.body("Housing")
 fc.pad(body, fc.sketch(body, "XY", fc.rect(60, 60), name="Sk"), 30, reverse=True, name="Block")
@@ -281,6 +283,24 @@ def anchors(txt, pred):
             out.append((m.group(1).strip(), [dict((k, float(v)) for k, v in re.findall(r"(\w)=(-?[\d.]+)", a))
                                              for a in re.findall(r"\(([^)]*)\)", m.group(2))]))
     return out
+
+
+def anchors_of(txt, name):
+    """drawing read lines → the model coordinates of dimension name's anchors, [{axis: value}, …]."""
+    m = re.search(r"^\s*dim\s+%s\s.*?anchors (.*)$" % re.escape(name), txt, re.M)
+    return [dict((k, float(v)) for k, v in re.findall(r"(\w)=(-?[\d.]+)", a))
+            for a in re.findall(r"\(([^)]*)\)", m.group(1))] if m else []
+
+
+def view_boxes(txt):
+    """drawing read lines → {view: ((x, y) centre, (x0, y0, x1, y1) outline box)}, page mm."""
+    return {m[0]: ((float(m[1]), float(m[2])), tuple(float(v) for v in m[3:])) for m in re.findall(
+        r"^\s*view\s+(\S+)\s.*? at \((-?[\d.]+), (-?[\d.]+)\)\s+box \((-?[\d.]+), (-?[\d.]+)\)–\((-?[\d.]+), "
+        r"(-?[\d.]+)\)", txt, re.M)}
+
+
+def overlap(a, b):
+    return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
 
 
 def fc_source(fcstd, page_hint=None):
@@ -440,6 +460,42 @@ try:
           and "has no Vertex99" in txt and "valid ops:" in txt and not os.path.isfile(os.path.join(dd, "Plate.r03.FCStd")),
           txt)
     check("no FCBak files after edits", not [f for f in os.listdir(dd) if f.endswith(".FCBak")], os.listdir(dd))
+
+    print("edit: a dimension's default place clears the other views (the side with room)")
+    err, txt, _ = c.tool("drawing", {"project": "housing", "part": "Housing"})
+    check("housing drawn on A3 at 2:1", not err and "A3 ISO 5457 landscape, scale 2:1" in txt, txt)
+    zz = {"op": "add_dimension", "a": "Housing.face(-Z)", "b": "Housing.face(+Z)", "type": "DistanceY"}
+    err, txt, _ = c.tool("drawing", {"action": "edit", "project": "housing", "ops": [dict(zz, view="Front"),
+                                                                                    dict(zz, view="Left")]})
+    vb = view_boxes(txt)
+    fb, lb = vb.get("Front", ((0, 0), (0, 0, 0, 0)))[1], vb.get("Left", ((0, 0), (0, 0, 0, 0)))[1]
+    check("read lists each view's outline box on the page (Front: 60 × 30 at 2:1)", set(vb) == {
+        "Front", "Top", "Left", "Iso"} and abs(fb[2] - fb[0] - 120) < 0.05 and abs(fb[3] - fb[1] - 60) < 0.05, txt)
+    check("…the Left view's outline 6 mm right of the Front view's: no room for a dimension there",
+          abs(lb[0] - fb[2] - 6) < 0.5, vb)
+    placed = {m[3]: (m[0], float(m[1]), float(m[2])) for m in re.findall(
+        r"dimension (\S+) DistanceY \S+ ↔ \S+ verified ✓ 30\.000, at \((-?[\d.]+), (-?[\d.]+)\) mm from the (\w+) "
+        r"view centre, outside the outline \(move it", txt)}
+    check("both dimensions verified and placed by default with nothing in the way", not err and set(placed) == {
+        "Front", "Left"} and "⚠" not in txt, txt)
+    for vw, (name, x, y) in sorted(placed.items()):
+        if vw not in vb:
+            continue
+        (cx, cy), _ = vb[vw]
+        px, py = cx + x, cy + y
+        tb = (px - 4, py - 2.5, px + 4, py + 2.5)                    # its text "30", generously
+        hit = [v for v, (_, b) in vb.items() if v != vw and overlap(tb, b)]
+        check("…%s's text at page (%.1f, %.1f) is outside every other view's box, on the sheet" % (vw, px, py),
+              not hit and 20 < tb[0] and tb[2] < 410 and 10 < tb[1] and tb[3] < 287, (hit, vb))
+        near = [n for n, t, v, dx, dy, refs in dims_of(txt) if n != name and refs.startswith(vw + ".")
+                and overlap(tb, (cx + float(dx) - 3.5, cy + float(dy) - 2.5, cx + float(dx) + 3.5,
+                                 cy + float(dy) + 2.5))]
+        check("…and clear of the %s view's other dimension texts" % vw, not near, (near, txt))
+    if set(placed) == {"Front", "Left"} <= set(vb):
+        check("…the Front view's on its left, the next column out (the Left view is 6 mm right of it)",
+              vb["Front"][0][0] + placed["Front"][1] < vb["Front"][1][0] - 10, placed)
+        check("…the Left view's on its right, where there is room", vb["Left"][0][0] + placed["Left"][1]
+              > vb["Left"][1][2], placed)
 
     print("sheet_status and export (worker ops used by release)")
     import freecad_mcp as srv
@@ -787,8 +843,13 @@ try:
     check("faces 30 apart, no type: DistanceY 30 (it was a Distance to the bore's rim, 31.953, 'verified ✓')",
           not err and re.search(r"DistanceY Housing\.face\(-Z\) ↔ Housing\.face\(\+Z\) verified ✓ 30\.000", txt)
           and "31.953" not in txt, txt)
-    check("…anchored where the faces end nearest the dimension (the outline's right corners)",
-          has_dim(txt, "30", x=[30, 30], z=[-30, 0]), txt)
+    zy = re.search(r"dimension (\S+) DistanceY Housing\.face\(-Z\) ↔ Housing\.face\(\+Z\) verified ✓ 30\.000, at "
+                   r"\((-?[\d.]+), ", txt)
+    za = anchors_of(txt, zy.group(1)) if zy else []
+    check("…placed left of the Front view (the Left view leaves no room on its right) and anchored where the faces "
+          "end nearest it: the outline's left corners", zy and float(zy.group(2)) < 0
+          and sorted(p.get("x", 1e9) for p in za) == [-30, -30] and sorted(p.get("z", 1e9) for p in za) == [-30, 0],
+          (za, txt))
     check("…type Distance: aligned along their normal, 30", re.search(
         r"Distance Housing\.face\(-Z\) ↔ Housing\.face\(\+Z\) verified ✓ 30\.000", txt), txt)
     check("…pocket floor ↔ top face: DistanceY 8", re.search(
