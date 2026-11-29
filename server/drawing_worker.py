@@ -2746,20 +2746,212 @@ def _outline(view, shape, vmap):
     return min(us), min(vs), max(us), max(vs)
 
 
-def _default_dim_pos(page, view, kind, pa, pb, box):
-    """Outside the outline, stacked after the dimensions already there: below
-    for horizontal, right for vertical (paper mm from the view centre)."""
+PLACE_GAP = 2.0         # paper mm an added dimension keeps from another view's outline (a view paints over its box)
+PLACE_LEVELS = 40       # stacked places tried on each side of a view for an added dimension
+
+
+def _page_xy(o):
+    """Page position (mm) of a view or annotation."""
+    return float(getattr(o.X, "Value", o.X)), float(getattr(o.Y, "Value", o.Y))
+
+
+def _text_box(x, y, w):
+    """Box of a dimension text of width w centred at (x, y) (its height as declutter takes it)."""
+    h = DIM_FONT * 1.25
+    return (x - w / 2, y - h / 2, x + w / 2, y + h / 2)
+
+
+def _shift(r, dx, dy):
+    """A box or segment (x0, y0, x1, y1) moved by (dx, dy)."""
+    return (r[0] + dx, r[1] + dy, r[2] + dx, r[3] + dy)
+
+
+def _bbox(box, segs):
+    xs = [box[0], box[2]] + [c for s in segs for c in (s[0], s[2])]
+    ys = [box[1], box[3]] + [c for s in segs for c in (s[1], s[3])]
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def _crosses(seg, b, gap=0.0):
+    """The segment (x0, y0, x1, y1) runs through box b grown by gap (Liang–Barsky)."""
+    x0, y0, x1, y1 = seg
+    dx, dy = x1 - x0, y1 - y0
+    t0, t1 = 0.0, 1.0
+    for p, q in ((-dx, x0 - b[0] + gap), (dx, b[2] + gap - x0), (-dy, y0 - b[1] + gap), (dy, b[3] + gap - y0)):
+        if abs(p) < 1e-12:
+            if q < 0:
+                return False
+            continue
+        r = q / p
+        if p < 0:
+            t0 = max(t0, r)
+        else:
+            t1 = min(t1, r)
+        if t0 > t1:
+            return False
+    return True
+
+
+def _lin_parts(kind, X, Y, w, a, b):
+    """(text box, [segments]) of a linear dimension with its text centred at
+    (X, Y) and its ends at a and b, all in one frame (paper mm). ISO
+    referencing: the text sits above a horizontal dimension line and beside
+    a vertical one, the line at the text's edge nearer the ends; extension
+    lines run from the ends 2 mm past the dimension line."""
+    (ax, ay), (bx, by) = a, b
+    if kind == "DistanceX":
+        ly = Y - DIM_FONT
+        o = -2.0 if ly < (ay + by) / 2 else 2.0
+        segs = [(min(ax, bx), ly, max(ax, bx), ly), (ax, ay, ax, ly + o), (bx, by, bx, ly + o)]
+    elif kind == "DistanceY":
+        right = X > (ax + bx) / 2
+        lx = X - w / 2 if right else X + w / 2
+        o = 2.0 if right else -2.0
+        segs = [(lx, min(ay, by), lx, max(ay, by)), (ax, ay, lx + o, ay), (bx, by, lx + o, by)]
+    else:                                   # aligned: its dimension line parallel to a–b, at the text
+        L = math.hypot(bx - ax, by - ay) or 1.0
+        nx, ny = -(by - ay) / L, (bx - ax) / L
+        t = (X - ax) * nx + (Y - ay) * ny
+        o = t + (2.0 if t >= 0 else -2.0)
+        segs = [(ax + t * nx, ay + t * ny, bx + t * nx, by + t * ny),
+                (ax, ay, ax + o * nx, ay + o * ny), (bx, by, bx + o * nx, by + o * ny)]
+    return _text_box(X, Y, w), segs
+
+
+def _dim_parts(d):
+    """(text box, [segments]) of a dimension on the sheet, page mm: a linear
+    one with its dimension and extension lines from where its ends are
+    drawn; a radius, diameter or callout its text only."""
+    v = d.References2D[0][0]
+    vx, vy = _page_xy(v)
+    X, Y, w = vx + d.X.Value, vy + d.Y.Value, text_w(dim_text(d))
+    if d.Type in ("DistanceX", "DistanceY", "Distance") and not d.References3D:
+        pts = []
+        for s in _subs(d):
+            if s.startswith("Vertex"):
+                pts.append(v.getVertexByIndex(int(s[6:])).Point)
+            elif s.startswith("Edge"):
+                e = v.getEdgeByIndex(int(s[4:]))
+                pts += [e.valueAt(e.FirstParameter), e.valueAt(e.LastParameter)]
+        if len(pts) == 2:
+            sc = v.Scale
+            return _lin_parts(d.Type, X, Y, w, *[(vx + p.x * sc, vy + p.y * sc) for p in pts])
+    return _text_box(X, Y, w), []
+
+
+def _sheet_size(page):
+    """(width, height) of the page's sheet in mm, or None."""
+    try:
+        return float(page.Template.Width.Value), float(page.Template.Height.Value)
+    except Exception:  # noqa: BLE001 — no template
+        return None
+
+
+def _sheet_obstacles(page, view, views):
+    """What a dimension added to view keeps clear of, page mm: (areas,
+    texts, lines, frame). areas [(what, box, gap, is a view)]: the other
+    views' outlines and their dimensions (text and lines), the notes and
+    captions, the title block; texts [(what, box)] and lines [(what,
+    segment)]: the texts and the dimension and extension lines of view's own
+    dimensions (the new lines may cross their lines, not their texts);
+    frame: the drawing area inside the sheet's frame, or None."""
+    areas, texts, lines = [], [], []
+    for v in views.values():
+        if v.Name != view.Name:
+            try:
+                areas.append(("the %s view" % v.Label, _view_box(v), PLACE_GAP, True))
+            except Exception:  # noqa: BLE001 — a view without geometry
+                pass
+    for d in page_dims(page):
+        try:
+            tb, segs = _dim_parts(d)
+            owner = d.References2D[0][0]
+        except Exception:  # noqa: BLE001
+            continue
+        what = "%s of the %s view" % (d.Name, owner.Label)
+        if owner.Name == view.Name:
+            texts.append((what, tb))
+            lines += [(what, s) for s in segs]
+        else:
+            areas.append((what, _bbox(tb, segs), 1.0, False))
+    for a in page.Views:
+        if a.TypeId == "TechDraw::DrawViewAnnotation":
+            try:
+                txt = list(a.Text)
+                w, h = note_box(txt, a.TextSize.Value)
+                x, y = _page_xy(a)
+            except Exception:  # noqa: BLE001
+                continue
+            what = "the NOTES" if txt[:1] == ["NOTES"] else "the note %r" % (txt[:1] or [""])[0][:30]
+            areas.append((what, (x - w / 2, y - h / 2, x + w / 2, y + h / 2), 1.0, False))
+    size, frame = _sheet_size(page), None
+    if size:
+        W, H = size
+        iso = "ISO5457" in os.path.basename(getattr(page.Template, "Template", "") or "")
+        frame = (20.0 if iso else 10.0, 10.0, W - 10.0, H - 10.0)
+        if iso:
+            areas.append(("the title block", (W - 10.0 - TITLE_W, 10.0, W - 10.0, 10.0 + TITLE_H), 1.0, False))
+    return areas, texts, lines, frame
+
+
+def _place_hits(obst, tb, segs):
+    """What a text box and segments (page mm) run into, [(what, is a view)]:
+    [] when clear, None when they leave the drawing area."""
+    areas, texts, lines, frame = obst
+    if frame is not None:
+        f0, f1, f2, f3 = frame[0] + 1, frame[1] + 1, frame[2] - 1, frame[3] - 1
+        pts = [(tb[0], tb[1]), (tb[2], tb[3])] + [p for s in segs for p in ((s[0], s[1]), (s[2], s[3]))]
+        if any(not (f0 <= x <= f2 and f1 <= y <= f3) for x, y in pts):
+            return None
+    hits = [(what, view) for what, box, gap, view in areas
+            if _overlap(tb, box, gap) or any(_crosses(s, box, gap) for s in segs)]
+    hits += [(what, False) for what, box in texts if _overlap(tb, box, 1.0) or any(_crosses(s, box, 0.3) for s in segs)]
+    return hits + [(what, False) for what, s in lines if _crosses(s, tb, 0.3)]
+
+
+def _default_dim_pos(page, view, kind, pa, pb, box, text, views):
+    """(x, y, hits): the text place of a new linear dimension of view, paper
+    mm from the view centre: the first place, outward from the dimensions
+    already on that side, right of the outline for a vertical one and below
+    it for a horizontal one — then the same on the other side (left: the
+    next column of the vertical dimensions there; above) — whose text,
+    dimension line and extension lines clear what _sheet_obstacles lists.
+    When none does, the first that at least clears the other views (else
+    the first on the sheet), with hits naming what it runs into."""
     sc = view.Scale
-    xmin, ymin, xmax, ymax = box
-    dims = page_dims(page, view)
-    horizontal = kind == "DistanceX" or (kind == "Distance" and abs(pa[0] - pb[0]) >= abs(pa[1] - pb[1]))
+    xmin, ymin, xmax, ymax = (c * sc for c in box)
+    a, b = (pa[0] * sc, pa[1] * sc), (pb[0] * sc, pb[1] * sc)
+    w = text_w(text)
+    horizontal = kind == "DistanceX" or (kind == "Distance" and abs(a[0] - b[0]) >= abs(a[1] - b[1]))
+    stacked = [d for d in page_dims(page, view) if d.Type in ("DistanceX" if horizontal else "DistanceY", "Distance")]
+    cands = []                              # (side, level out, x, y): below / right first
     if horizontal:
-        below = [d.Y.Value for d in dims if d.Type in ("DistanceX", "Distance") and d.Y.Value < ymin * sc]
-        y = min([ymin * sc - 8] + [b - DIM_STEP for b in below])
-        return (pa[0] + pb[0]) / 2 * sc, y
-    right = [d.X.Value for d in dims if d.Type in ("DistanceY", "Distance") and d.X.Value > xmax * sc]
-    x = max([xmax * sc + 8] + [r + 10 for r in right])
-    return x, (pa[1] + pb[1]) / 2 * sc
+        x = (a[0] + b[0]) / 2
+        lo = min([ymin - 8] + [d.Y.Value - DIM_STEP for d in stacked if d.Y.Value < ymin])
+        hi = max([ymax + 8] + [d.Y.Value + DIM_STEP for d in stacked if d.Y.Value > ymax])
+        for k in range(PLACE_LEVELS):
+            cands += [(0, k, x, lo - k * DIM_STEP), (1, k, x, hi + k * DIM_STEP)]
+    else:                                   # columns: each line 3 mm out from the text before it
+        y = (a[1] + b[1]) / 2
+        r = max([xmax + 6] + [d.X.Value + text_w(dim_text(d)) / 2 + 3 for d in stacked if d.X.Value > xmax])
+        lft = min([xmin - 6] + [d.X.Value - text_w(dim_text(d)) / 2 - 3 for d in stacked if d.X.Value < xmin])
+        for k in range(PLACE_LEVELS):
+            cands += [(0, k, r + k * (w + 3) + w / 2, y), (1, k, lft - k * (w + 3) - w / 2, y)]
+    cands.sort()
+    obst = _sheet_obstacles(page, view, views)
+    vx, vy = _page_xy(view)
+    best = None
+    for i, (_, _, x, y) in enumerate(cands):
+        tb, segs = _lin_parts(kind, x, y, w, a, b)
+        hits = _place_hits(obst, _shift(tb, vx, vy), [_shift(s, vx, vy) for s in segs])
+        if hits is None:
+            continue
+        if not hits:
+            return x, y, []
+        key = (any(v for _, v in hits), i)
+        if best is None or key < best[0]:
+            best = (key, x, y, [what for what, _ in hits])
+    return best[1:] if best else (cands[0][2], cands[0][3], ["the edge of the drawing area"])
 
 
 def _resolve_end(doc, views, view, ref):
@@ -2962,14 +3154,15 @@ def _dimension(doc, page, views, op):
         truth, why = _model_distance(view, typ, ends)
     if why and not op.get("text"):
         raise DrawingError(why)
-    if ox is not None or oy is not None:
-        dx, dy = _default_dim_pos(page, view, typ, ends[0]["pos"], ends[1]["pos"], box)
-        x, y = (dx if ox is None else ox), (dy if oy is None else oy)
-        where = "at (%s, %s) — your x/y: paper mm from the %s view centre" % (_w(x), _w(y), view.Label)
+    if ox is not None and oy is not None:
+        x, y, hits = ox, oy, []
     else:
-        x, y = _default_dim_pos(page, view, typ, ends[0]["pos"], ends[1]["pos"], box)
-        where = "at (%s, %s) mm from the %s view centre, outside the outline (move it with move)" % (
-            _w(x), _w(y), view.Label)
+        # the value it will show, from the ends as they are: _face_ends moves face ends along their lines only
+        (ua, va), (ub, vb) = ends[0]["pos"], ends[1]["pos"]
+        shows = {"DistanceX": abs(ua - ub), "DistanceY": abs(va - vb)}.get(typ, math.hypot(ua - ub, va - vb))
+        label = str(op.get("text") or _w(shows)) + (" " + tol[0] if tol else "")
+        x, y, hits = _default_dim_pos(page, view, typ, ends[0]["pos"], ends[1]["pos"], box, label, views)
+        x, y = (x if ox is None else ox), (y if oy is None else oy)
     if "line" in ends[0]:                    # parallel faces seen edge-on: their ends nearest the dimension line
         t2 = ends[0]["line"][1]
         _face_ends(ends, typ, (x * t2[0] + y * t2[1]) / view.Scale)
@@ -3018,6 +3211,15 @@ def _dimension(doc, page, views, op):
     except BaseException:
         cleanup(d)
         raise
+    if ox is not None or oy is not None:
+        where = "at (%s, %s) — your x/y: paper mm from the %s view centre" % (_w(x), _w(y), view.Label)
+    elif hits:
+        where = ("at (%s, %s) mm from the %s view centre, outside the outline — ⚠ no place beside the view is clear: "
+                 "it runs into %s; move it (move %s to new x/y)" % (_w(x), _w(y), view.Label,
+                                                                     ", ".join(list(dict.fromkeys(hits))[:3]), d.Name))
+    else:
+        where = "at (%s, %s) mm from the %s view centre, outside the outline (move it with move)" % (
+            _w(x), _w(y), view.Label)
     shown = ""
     if op.get("text"):
         shown = " text '%s' (%s)" % (op["text"], "the model value is %s" % fmt(truth, 3) if truth is not None else
@@ -3974,8 +4176,12 @@ def describe_pages(doc):
                                                                 _w(v.Y.Value)))
             elif t in ("DrawViewPart", "DrawProjGroupItem", "DrawViewSection", "DrawViewDetail"):
                 src = ", ".join(o.Label for o in v.Source) if hasattr(v, "Source") else ""
-                lines.append("  view  %-12s %-16s source %s  dir (%s)  scale %s  at (%s, %s)%s" % (
-                    v.Label, t, src, an._pt(v.Direction), scale_text(v.Scale), _w(v.X), _w(v.Y),
+                try:
+                    box = "  box (%s, %s)–(%s, %s)" % tuple(_w(c) for c in _view_box(v))
+                except Exception:  # noqa: BLE001 — no geometry
+                    box = ""
+                lines.append("  view  %-12s %-16s source %s  dir (%s)  scale %s  at (%s, %s)%s%s" % (
+                    v.Label, t, src, an._pt(v.Direction), scale_text(v.Scale), _w(v.X), _w(v.Y), box,
                     "  hidden lines" if getattr(v, "HardHidden", False) else ""))
             elif t == "DrawProjGroup":
                 lines.append("  group %-12s %d views, %s" % (v.Label, len(v.Views), v.ProjectionType))
