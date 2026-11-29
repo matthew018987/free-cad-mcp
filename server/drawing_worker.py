@@ -2815,6 +2815,104 @@ def _face_pos(face, other, vmap):
     return vmap(q), q
 
 
+def _parallel_faces(ends):
+    """(unit normal of the first face, signed distance along it to the second
+    face's plane) when both ends are parallel planar faces, else None."""
+    if not all("face" in e for e in ends):
+        return None
+    planes = []
+    for e in ends:
+        u0, u1, v0, v1 = e["face"].ParameterRange
+        n = e["face"].normalAt((u0 + u1) / 2, (v0 + v1) / 2)
+        n.normalize()
+        planes.append((e["face"].CenterOfMass, n))
+    (ca, na), (cb, nb) = planes
+    if abs(abs(na.dot(nb)) - 1) > 1e-9:
+        return None
+    return na, (cb - ca).dot(na)
+
+
+def _face_span(face, vmap, t2):
+    """(min, max) along t2 of a planar face seen edge-on — a line in the view,
+    whose ends its outer wire gives."""
+    try:
+        edges = face.OuterWire.Edges
+    except Exception:  # noqa: BLE001
+        edges = face.Edges
+    ss = []
+    for e in edges:
+        try:
+            pts = e.discretize(Deflection=1e-3)
+        except Exception:  # noqa: BLE001
+            pts = [v.Point for v in e.Vertexes]
+        for p in pts:
+            u, v = vmap(p)
+            ss.append(u * t2[0] + v * t2[1])
+    return min(ss), max(ss)
+
+
+def _face_pair(views, view, vmap, ends, pair, given):
+    """Two parallel planar faces: (type, plane-to-plane distance, why it cannot
+    be drawn). Seen edge-on each face is a line in the view and the dimension
+    is square to both: DistanceX / DistanceY when their normal is the view's
+    horizontal / vertical, else an aligned Distance along the normal (any
+    picked points' 3D distance is not the faces' distance). Sets each end's
+    pos and, edge-on, its line for _face_ends."""
+    n, dist = pair
+    a, b = ends
+    names = "%s ↔ %s" % (a["label"], b["label"])
+    ca = a["face"].CenterOfMass
+    a["pos"], b["pos"] = vmap(ca), vmap(ca + n * dist)       # joined along the normal
+    if abs(dist) < 1e-6:
+        return given or "Distance", 0.0, "%s lie in one plane — there is no distance between them" % names
+    vd = Vector(view.Direction)
+    vd.normalize()
+    if abs(n.dot(vd)) > 1e-6:
+        edge_on = [v.Label for v in views.values() if abs(n.dot(Vector(v.Direction).normalize())) < 1e-6]
+        use = "use the %s view" % " or ".join(edge_on) if edge_on else "add a view that sees them edge-on"
+        if abs(abs(n.dot(vd)) - 1) < 1e-6:
+            why = "%s: these parallel faces face the %s view, so their distance (%s) is along the line of sight — %s"
+        else:
+            why = "%s: these parallel faces are seen at an angle in the %s view, so their distance (%s) would show " \
+                  "foreshortened — %s (or pass text)"
+        return given or "Distance", abs(dist), why % (names, view.Label, fmt(abs(dist), 3), use)
+    xd, yd = view_axes(view)
+    default = "DistanceX" if abs(abs(n.dot(xd)) - 1) < 1e-9 else "DistanceY" if abs(abs(n.dot(yd)) - 1) < 1e-9 \
+        else "Distance"
+    typ, why = given or default, None
+    if typ not in ("Distance", default):
+        why = "%s: these parallel faces are %s apart square to them, %s in the %s view — %s would not measure " \
+              "that; use %s (or leave type out)" % (names, fmt(abs(dist), 3), {
+                  "DistanceX": "horizontally", "DistanceY": "vertically", "Distance": "at an angle"}[default],
+                  view.Label, typ, default)
+    o, p = vmap(ca), vmap(ca + n)
+    L = math.hypot(p[0] - o[0], p[1] - o[1])
+    n2 = ((p[0] - o[0]) / L, (p[1] - o[1]) / L)
+    t2 = (-n2[1], n2[0])                                     # along the faces' lines
+    for e in ends:
+        c = vmap(e["face"].CenterOfMass)
+        e["line"] = (n2, t2, c[0] * n2[0] + c[1] * n2[1]) + _face_span(e["face"], vmap, t2)
+    lo, hi = max(a["line"][3], b["line"][3]), min(a["line"][4], b["line"][4])
+    _face_ends(ends, typ, (lo + hi) / 2)
+    return typ, abs(dist), why
+
+
+def _face_ends(ends, typ, s):
+    """Each face end where its line in the view is nearest s (the dimension
+    line's place along the faces): short extension lines. An aligned Distance
+    keeps both ends on one normal — where both faces are, else in the gap
+    between them."""
+    (_, _, _, loa, hia), (_, _, _, lob, hib) = ends[0]["line"], ends[1]["line"]
+    if typ == "Distance":
+        lo, hi = sorted((max(loa, lob), min(hia, hib)))
+        ss = (min(max(s, lo), hi),) * 2
+    else:
+        ss = (min(max(s, loa), hia), min(max(s, lob), hib))
+    for e, si in zip(ends, ss):
+        n2, t2, h = e["line"][:3]
+        e["pos"] = (h * n2[0] + si * t2[0], h * n2[1] + si * t2[1])
+
+
 def _op_xy(op):
     """The op's x / y as floats (None when not given), checked before anything is made."""
     out = []
@@ -2846,20 +2944,35 @@ def _dimension(doc, page, views, op):
         return _circle_dim(doc, page, views, view, op, typ if typ in ("Radius", "Diameter") else "Diameter",
                            refs[0], box, callout=kind == "add_hole_callout", tol=tol, xy=(ox, oy))
     ends = [_resolve_end(doc, views, view, r) for r in refs[:2]]
-    for i, e in enumerate(ends):
-        if "p3" in e:
-            e["pos"] = vmap(e["p3"])
-    for i, e in enumerate(ends):
-        if "face" in e:
-            other = ends[1 - i]
-            if "face" in other and "pos" not in other:
-                other = None
-            e["pos"], q = _face_pos(e["face"], other, vmap)
-            if q is not None:
-                e["p3"] = q
-    truth, why = _model_distance(view, typ, ends)
+    pair = _parallel_faces(ends)
+    if pair:
+        typ, truth, why = _face_pair(views, view, vmap, ends, pair, op.get("type"))
+    else:
+        for i, e in enumerate(ends):
+            if "p3" in e:
+                e["pos"] = vmap(e["p3"])
+        for i, e in enumerate(ends):
+            if "face" in e:
+                other = ends[1 - i]
+                if "face" in other and "pos" not in other:
+                    other = None
+                e["pos"], q = _face_pos(e["face"], other, vmap)
+                if q is not None:
+                    e["p3"] = q
+        truth, why = _model_distance(view, typ, ends)
     if why and not op.get("text"):
         raise DrawingError(why)
+    if ox is not None or oy is not None:
+        dx, dy = _default_dim_pos(page, view, typ, ends[0]["pos"], ends[1]["pos"], box)
+        x, y = (dx if ox is None else ox), (dy if oy is None else oy)
+        where = "at (%s, %s) — your x/y: paper mm from the %s view centre" % (_w(x), _w(y), view.Label)
+    else:
+        x, y = _default_dim_pos(page, view, typ, ends[0]["pos"], ends[1]["pos"], box)
+        where = "at (%s, %s) mm from the %s view centre, outside the outline (move it with move)" % (
+            _w(x), _w(y), view.Label)
+    if "line" in ends[0]:                    # parallel faces seen edge-on: their ends nearest the dimension line
+        t2 = ends[0]["line"][1]
+        _face_ends(ends, typ, (x * t2[0] + y * t2[1]) / view.Scale)
     created = []
 
     def cleanup(d=None):
@@ -2888,14 +3001,6 @@ def _dimension(doc, page, views, op):
         raise DrawingError("%s ↔ %s: the %s view would show %s but the model distance is %s — use a view that "
                            "looks perpendicular to it (or pass text)" % (ends[0]["label"], ends[1]["label"],
                                                                          view.Label, fmt(expected, 3), fmt(truth, 3)))
-    if ox is not None or oy is not None:
-        dx, dy = _default_dim_pos(page, view, typ, (xa, ya), (xb, yb), box)
-        x, y = (dx if ox is None else ox), (dy if oy is None else oy)
-        where = "at (%s, %s) — your x/y: paper mm from the %s view centre" % (_w(x), _w(y), view.Label)
-    else:
-        x, y = _default_dim_pos(page, view, typ, (xa, ya), (xb, yb), box)
-        where = "at (%s, %s) mm from the %s view centre, outside the outline (move it with move)" % (
-            _w(x), _w(y), view.Label)
     d = None
     try:
         d = add_dim(doc, page, view, typ, ["Vertex%d" % ends[0]["idx"], "Vertex%d" % ends[1]["idx"]], x=x, y=y,

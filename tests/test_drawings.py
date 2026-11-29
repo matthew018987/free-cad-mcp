@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Drawings (drawing_worker.py, drawing_support.py): real dimension
 values on read, create ops + FcSource, verified edit dimensions (no Y mirror,
-face and view-vertex refs, outside placement, Radius, remove cleanup, note
-size), scale strings and paper planning, notes (units, chamfer vs break edges,
+face and view-vertex refs, parallel faces square to each other, outside
+placement, Radius, remove cleanup, note size), scale strings and paper planning, notes (units, chamfer vs break edges,
 print compensation, wrapping), turned parts, drawing numbers, sheet_status,
 export and FCBak cleanup; pockets, slots, steps and cut-outs (size, location,
 depth, corner radii, patterns), turned parts in SECTION A-A (bores, fits,
@@ -187,6 +187,15 @@ body = fc.body("Cover")
 fc.pad(body, fc.sketch(body, "XY", fc.rect(80, 50), name="Sk"), 10, name="Base")
 fc.pocket(body, fc.sketch(body, "XY", fc.rrect(60, 30, r=4), name="UnderSk"), 6, reverse=True, name="Under")
 """
+# a bore through the middle of both Z faces: the nearest point of the top face to the bottom face's centre is
+# on the bore's rim, so a dimension between the faces once ran there (31.953) and still said "verified ✓"
+HOUSING = """P = fc.params()
+body = fc.body("Housing")
+fc.pad(body, fc.sketch(body, "XY", fc.rect(60, 60), name="Sk"), 30, reverse=True, name="Block")
+fc.holes(body, on=fc.face(body, "+Z"), at=[(0, 0)], spec="Ø22 H7", depth="through", name="Bore")
+fc.holes(body, on=fc.face(body, "+Z"), at=fc.rect_pattern(40, 40), spec="M5 tapped", depth=10, name="Taps")
+fc.pocket(body, fc.sketch(body, "XY", fc.rect(12, 8, center=(0, 24)), name="PocketSk"), 8, name="Pocket")
+"""
 # D2 · turned parts with internal features: a counterbored bush, a tapped + H7 seat adapter, a sleeve with an
 # internal groove and chamfered bore mouths (Part API)
 BUSH = """P = fc.params()
@@ -342,6 +351,7 @@ try:
     project("chamfered", CHAMFERED, cnc, {})
     project("window", WINDOW, {"process": "laser", "material": {"name": "5052 aluminium"}}, {})
     project("under", UNDER, cnc, {})
+    project("housing", HOUSING, cnc, {})
     turning = {"process": "turning", "material": {"name": "CuSn8 bronze"}}
     project("bush", BUSH, turning, {})
     project("seat", SEAT, turning, {})
@@ -353,8 +363,8 @@ try:
     c = Client(tmp)
     c.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})
     for p in ("plate4", "gusset", "spacer", "printed", "shaft", "flange", "centre", "mover", "taps", "pin", "rail",
-              "disc", "conveyor-v2", "pair", "pockets", "tray", "slots", "chamfered", "window", "under", "bush", "seat",
-              "sleeve", "bent", "dome") + (("ubracket", ) if HAS_SHEET_METAL else ()):
+              "disc", "conveyor-v2", "pair", "pockets", "tray", "slots", "chamfered", "window", "under", "housing",
+              "bush", "seat", "sleeve", "bent", "dome") + (("ubracket", ) if HAS_SHEET_METAL else ()):
         err, txt, _ = c.tool("build", {"project": p, "views": []})
         check("%s builds" % p, not err and "BUILD ✓" in txt, txt[:600])
 
@@ -763,6 +773,33 @@ try:
         {"op": "add_dimension", "view": "Top", "a": "Plate.holes(d=4.5)[0]", "b": "Plate.holes(d=4.5)[3]"}]})
     check("…an in-plane Top distance between two holes is the 3D distance (45 × 30 → 54.083)", not err
           and re.search(r"verified ✓ 54\.083", txt), txt)
+
+    print("add_dimension between two parallel faces: their distance square to them")
+    err, txt, _ = c.tool("drawing", {"project": "housing", "part": "Housing", "return_image": False})
+    check("housing with a bore through both Z faces is drawn", not err and re.search(r"dims\s+(\d+)/\1 verified", txt),
+          txt)
+    hd = os.path.join(tmp, "housing", "drawings")
+    zz = {"op": "add_dimension", "a": "Housing.face(-Z)", "b": "Housing.face(+Z)", "view": "Front"}
+    err, txt, _ = c.tool("drawing", {"action": "edit", "doc": os.path.join(hd, "Housing.FCStd"), "return_image": False,
+                                     "ops": [zz, dict(zz, type="Distance"), {
+                                         "op": "add_dimension", "a": "Housing.face(+Z)", "b": "Housing.face(+Z, at=-8)",
+                                         "view": "Left"}]})
+    check("faces 30 apart, no type: DistanceY 30 (it was a Distance to the bore's rim, 31.953, 'verified ✓')",
+          not err and re.search(r"DistanceY Housing\.face\(-Z\) ↔ Housing\.face\(\+Z\) verified ✓ 30\.000", txt)
+          and "31.953" not in txt, txt)
+    check("…anchored where the faces end nearest the dimension (the outline's right corners)",
+          has_dim(txt, "30", x=[30, 30], z=[-30, 0]), txt)
+    check("…type Distance: aligned along their normal, 30", re.search(
+        r"Distance Housing\.face\(-Z\) ↔ Housing\.face\(\+Z\) verified ✓ 30\.000", txt), txt)
+    check("…pocket floor ↔ top face: DistanceY 8", re.search(
+        r"DistanceY Housing\.face\(\+Z\) ↔ Housing\.face\(\+Z, at=-8\) verified ✓ 8\.000", txt), txt)
+    err, txt, _ = c.tool("drawing", {"action": "edit", "doc": os.path.join(hd, "Housing.r01.FCStd"), "ops": [
+        {"op": "add_dimension", "a": "Housing.face(-Z)", "b": "Housing.face(+Z)", "view": "Front", "type": "DistanceX"},
+        {"op": "add_dimension", "a": "Housing.face(-Z)", "b": "Housing.face(+Z)", "view": "Top"}]})
+    check("…DistanceX across them is refused, naming DistanceY", err and "DistanceX would not measure that; use "
+          "DistanceY" in txt and not os.path.isfile(os.path.join(hd, "Housing.r02.FCStd")), txt)
+    check("…so is the Top view, which sees them face-on, naming the views that see them edge-on",
+          "along the line of sight — use the Front or Left view" in txt, txt)
 
     def wcreate(proj, sheet, out=None):
         """drawing create through the worker (options the tool may not take), into <tmp>/<out>."""
