@@ -45,8 +45,7 @@ decide based on that evidence, not on how a picture looks.
   the drawing style and the release package. Mass uses the part's material
   density (set `density_g_cm3` if the material is unusual).
 - If process, material or a critical interface is unknown, ask now, in a short
-  batch. Don't ask about things you can sensibly default; state the default
-  instead.
+  batch. Don't ask what you can sensibly default; state the default instead.
 - Where the app can (Cowork), every build shows the user the live 3D view in the chat: they
   rotate, section and measure, and it follows later builds. If the first build's reply only
   names the page, offer `open_in_gui(viewer=true)` once: the same view in their browser. To watch in FreeCAD instead,
@@ -95,7 +94,7 @@ decide based on that evidence, not on how a picture looks.
     cones, fillets/corner radii = concave cylinders), `valid`
   - `fea_safety` (min), `fea_stress`, `fea_displacement` (max),
     `fea_frequency` (min Hz), `fea_buckling` (min factor) on a saved `analyze`
-    load case — stale when the geometry or the case changes
+    case — stale when the geometry or case changes, failing if not converged
 - **Gate:** show the user the key dimensions and checks as a compact table and
   get a yes before detailed modelling. Skip this only for trivial parts, small
   edits to an existing model, or if they told you to go ahead.
@@ -117,8 +116,7 @@ decide based on that evidence, not on how a picture looks.
   pilot or shaft).
 
 ### ④ Layout
-- Place the reference parts relative to each other and to the datums. Set the
-  envelope.
+- Place the reference parts against each other and the datums; set the envelope.
 - `build` → `render` (iso + front/top) → `check_fit` on the reference parts.
 - Settle the layout before detailing. Moving an interface later is expensive.
 - Several parts that move or bolt together: put them in an **Assembly**
@@ -169,10 +167,8 @@ After **every** build, read the whole report (also saved as `build/report.txt`):
   **blocks** progress. **A failed feature can be invisible**: FreeCAD keeps
   showing the last good shape. The report's feature list is authoritative, not
   the render.
-- An under-constrained sketch is fine while drafting; fix it before release
-  (release does not check sketches for you).
-- Read the Δ line. An unexpected volume or bbox change means you changed
-  something you didn't mean to.
+- Fix under-constrained sketches before release (release does not check them).
+- Read the Δ line: an unexpected volume or bbox change is an unintended edit.
 
 Before claiming that anything fits, aligns or clears, get **numbers**. Every
 requirement that can be checked belongs in `checks.json`, so it is re-verified
@@ -338,6 +334,9 @@ any time with `inspect(level="changes")`.
   - `"Ø4.2"`, `"Ø6 + cbore 10x4"` (plain or custom)
   - nut traps: `fc.nut_trap(body, on=fc.face(body, "-Z"), at=[(x, y)], size="M3")`
     makes a hex pocket (ISO 4032 + 0.2); add the bolt hole with `fc.holes`
+- **Tolerancing** (cnc and turning parts, any part with fits): datums, geometric
+  tolerances, functional sizes and surface texture go in `tolerances.json`
+  (`references/tolerancing.md`); every build checks it, the model's fits too.
 - **Print compensation is automatic.** FDM/SLA holes print undersize, so for
   parts made by `fdm`/`sla`, `fc.holes` enlarges clearance and plain holes (and
   their counterbores) by `project.json` → `dfm.hole_compensation_mm`
@@ -388,10 +387,10 @@ any time with `inspect(level="changes")`.
   `Bracket.holes(axis=Y)` — detected holes (concave cylinders of at least
   half a turn: fillets, pocket corners and slot ends are not holes);
   `Motor.bosses(d=22)` — shafts, pilots, pins
-- `Bracket.face(-Y, at=0)`, `Bracket.face(+Z, contains=[0,0,8])` — narrow the
-  face choice
+- `face(-Y, at=0)`, `face(+Z, contains=[0,0,8])` — narrow the face choice
 - `Motor.frame(mount)` — a named frame (its +Z acts as an axis against
   points, shapes and planes)
+- `Housing.datum(A)` — the datum feature `tolerances.json` names for A
 - `Bracket.Face6` — valid for the current revision only
 - `[x,y,z]` — a point; `plane(z=8)` — a plane; `axis([x,y,z],[dx,dy,dz])` — an axis
 
@@ -476,6 +475,7 @@ Read these when the task needs them (`${CLAUDE_SKILL_DIR}/references/…`, or `g
 - `references/troubleshooting.md`: build errors, refusals, assemblies, drawings, setup.
 - `references/fea.md`: load cases, frequency/buckling, bonded parts, reading results, limits.
 - `references/drawings.md`: what drawings show, options, ops, editing existing drawings.
+- `references/tolerancing.md`: `tolerances.json`: datums, GD&T, sizes, surfaces, rules.
 
 ---
 

@@ -1,0 +1,37 @@
+{
+  "parts": {
+    "Housing": {
+      "datums": {"A": "Housing.face(-Z)", "B": "Housing.holes(d=22)"},
+      "tolerances": [
+        {"id": "A-flat", "type": "flatness", "feature": "Housing.datum(A)", "tol": 0.02},
+        {"id": "seat-perp", "type": "perpendicularity", "feature": "Housing.datum(B)", "tol": 0.02, "datums": "A"},
+        {"id": "seat-Ra", "type": "surface", "feature": "Housing.holes(d=22)", "ra": 1.6,
+         "source": "bearing housing seat"},
+        {"id": "depth", "type": "size", "between": ["Housing.face(+Z)", "Housing.face(+Z, at=-8)"], "tol": "±0.05",
+         "source": "pocket depth for the cover"},
+        {"id": "m5-tapped", "type": "position", "feature": "Housing.holes(d=4.2)", "tol": 0.25, "projected": 8,
+         "datums": "A B", "source": "fixed M5 with Cover (bolted-joint rule)"}
+      ]
+    },
+    "Cover": {
+      "datums": {"A": "Cover.face(-Z)"},
+      "tolerances": [
+        {"id": "A-flat", "type": "flatness", "feature": "Cover.datum(A)", "tol": 0.05},
+        {"id": "m5-clear", "type": "position", "feature": "Cover.holes(d=5.5)", "tol": 0.25, "material": "M",
+         "datums": "A"}
+      ]
+    },
+    "Shaft": {
+      "datums": {"A": "Shaft.bosses(d=12)"},
+      "tolerances": [
+        {"id": "collar-runout", "type": "circular_runout", "feature": "Shaft.bosses(d=20)", "tol": 0.02, "datums": "A"}
+      ]
+    },
+    "Bearing": {
+      "tolerances": [
+        {"id": "width", "type": "size", "between": ["Bearing.face(-Z)", "Bearing.face(+Z)"], "tol": "0/-0.12",
+         "source": "ISO 492 normal class (608)"}
+      ]
+    }
+  }
+}

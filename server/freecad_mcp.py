@@ -1861,7 +1861,7 @@ def _drawing_create(args, request_id):
     rev = _doc_rev(pdir, doc)
     res = run_gui_worker("create", {"doc": doc, "sheets": sheets, "project": proj, "rev": rev,
                                     "out_dir": os.path.join(pdir, "out", "drawings"),
-                                    "save_dir": os.path.join(pdir, "drawings")},
+                                    "save_dir": os.path.join(pdir, "drawings"), "datums": scheme_datums(pdir)},
                          timeout=int(args.get("timeout", 400)), request_id=request_id)
     content = as_content(res, return_image=args.get("return_image", True))      # raises on failure
     out_sheets = res.get("sheets") or []
@@ -1917,6 +1917,7 @@ def t_drawing(args, request_id=None):
         res = {"ok": False, "error": "edit did not run"}
         try:
             res = run_gui_worker("edit", {"doc": doc, "page": args.get("page"), "ops": args["ops"], "save_as": save_as,
+                                          "datums": scheme_datums(pdir),
                                           "export_name": re.sub(r"(?i)\.fcstd$", "", os.path.basename(save_as)),
                                           "out_dir": os.path.join(pdir or os.path.dirname(doc), "out", "drawings")},
                                  timeout=int(args.get("timeout", 300)), request_id=request_id)
@@ -1980,7 +1981,8 @@ def t_analyze(args, request_id=None):
     from fea.json, merged with any given arguments, solved after a rebuild."""
     pdir = project_dir(args.get("project"))
     wargs = {k: args.get(k) for k in ("case", "part", "parts", "bonded", "analysis", "modes", "fixed", "loads",
-                                      "gravity", "material", "mesh_size", "refine", "save", "params")}
+                                      "gravity", "material", "mesh_size", "refine", "support_margin", "save",
+                                      "params")}
     wargs["project_dir"] = pdir
     wargs["timeout"] = int(args.get("timeout", 900))      # the worker stops CalculiX in time
     return maybe_background("analyze", args, "analyze", wargs, int(args.get("timeout", 900)), request_id,
@@ -2010,11 +2012,18 @@ def load_checks(pdir):
     return c if isinstance(c, list) else []
 
 
+def scheme_datums(pdir):
+    """{part: {letter: reference}} from the project's tolerances.json, for Part.datum(A) in drawing ops."""
+    raw = _read_json(os.path.join(pdir, tolerancing.SCHEME_FILE)) if pdir else None
+    return tolerancing.datum_refs(raw) if isinstance(raw, dict) else {}
+
+
 def inputs_sha1(pdir):
     """Fallback when the build does not report inputs_sha1: model.py, params.json, checks.json,
-    project.json, drawings.json (without the "_sheets" bookkeeping) and every file in refs/."""
+    project.json, drawings.json (without the "_sheets" bookkeeping), tolerances.json and every file in
+    refs/."""
     h = hashlib.sha1()
-    for fn in ("model.py", "params.json", "checks.json", "project.json", "drawings.json"):
+    for fn in ("model.py", "params.json", "checks.json", "project.json", "drawings.json", tolerancing.SCHEME_FILE):
         p = os.path.join(pdir, fn)
         if not os.path.isfile(p):
             continue
@@ -2234,7 +2243,8 @@ def _release_drawings(pdir, proj, data, rev, mode, parts, rel, tmpd, request_id,
         if not group:
             continue
         sheets = [dict(specs[lb]) for lb in group]
-        wargs = {"doc": data["fcstd"], "sheets": sheets, "project": proj, "rev": rev, "out_dir": tmpd}
+        wargs = {"doc": data["fcstd"], "sheets": sheets, "project": proj, "rev": rev, "out_dir": tmpd,
+                 "datums": scheme_datums(pdir)}
         if to_drawings:
             wargs["save_dir"] = ddir
         dres = run_gui_worker("create", wargs, timeout=600, request_id=request_id)
@@ -2315,8 +2325,9 @@ def t_release(args, request_id=None):
                 got = "lowest buckling factor %s" % (_g(ad.get("buckling_factor")) if ad.get("buckling_factor")
                                                      else "> %s" % _g(ad.get("buckling_factor_above")))
             else:
-                got = "max von Mises %s MPa, safety factor %s, max displacement %s mm" % (
-                    _g(ad.get("max_vm")), _g(ad.get("safety_factor")), _g(ad.get("max_disp")))
+                got = "max %s %s MPa, safety factor %s, max displacement %s mm" % (
+                    "principal stress" if ad.get("criterion") == "principal" else "von Mises",
+                    _g(ad.get("max_stress")), _g(ad.get("safety_factor")), _g(ad.get("max_disp")))
             fea_lines.append("  FEA      case '%s' re-solved for this model (%.0f s): %s" % (
                 case, ad.get("time") or a.get("elapsed") or 0, got))
         b = run_worker("build", {"project_dir": pdir, "params": {}, "views": [], "force": False}, timeout=600,
@@ -2548,7 +2559,7 @@ TOOLS = [
                                                      "(only after porting its edits into model.py)."},
          "adopt_gui_params": {"type": "boolean", "description": "If the build file was edited in the FreeCAD GUI, copy "
                               "Params-sheet edits into params.json and rebuild. Structural edits still block."},
-         "skip_checks": {"type": "boolean", "description": "Do not evaluate checks.json."},
+         "skip_checks": {"type": "boolean", "description": "Do not evaluate checks.json or tolerances.json."},
          "return_image": {"type": "boolean", "description": "Default true."},
          "timeout": {"type": "integer", "description": "Seconds. Default 300."}, "wait": _WAIT},
          ["project"])},
@@ -2574,10 +2585,13 @@ TOOLS = [
                     "through/blind with entry and bottom points), and a geometry index of every face "
                     "(plane normal/offset, cylinder radius/axis/concave). level=sketch: geometry and "
                     "constraints with values and expressions. level=params: spreadsheet values and every "
-                    "expression using them. Works on .FCStd, STEP, IGES and BREP.",
+                    "expression using them. level=tolerances (with project): tolerances.json resolved, every "
+                    "datum and entry with its feature, ✓/⚠/✗ and the rule behind each finding. Works on "
+                    ".FCStd, STEP, IGES and BREP.",
      "inputSchema": _obj({"doc": _DOC, "project": _PROJECT, "object": {"type": "string",
                                                                       "description": "Object label or name."},
-                          "level": {"type": "string", "enum": ["summary", "object", "sketch", "params", "changes"],
+                          "level": {"type": "string",
+                                    "enum": ["summary", "object", "sketch", "params", "changes", "tolerances"],
                                     "description": "changes = edits made to the build file outside model.py "
                                                    "(e.g. in the FreeCAD GUI) since the last build."},
                           "max_faces": {"type": "integer"}, "timeout": {"type": "integer"}})},
@@ -2791,24 +2805,30 @@ TOOLS = [
                                                           "(saves a new revision after the newest)."},
          "return_image": {"type": "boolean"}, "timeout": {"type": "integer"}})},
     {"name": "analyze", "handler": t_analyze, "wants_request_id": True,
-     "description": "FEA of one part, or of several parts bonded together (gmsh tet10 mesh, CalculiX). "
-                    "Rebuilds first, then solves a case: `fixed` — faces/holes that are held (geometry references: "
+     "description": "FEA of one part, or of several parts bonded together (gmsh tet10 mesh, CalculiX). Rebuilds "
+                    "first, then solves a case: `fixed` — faces/holes that are held (geometry references: "
                     "\"Bracket.holes(d=5.5)\" for bolted holes, \"Bracket.face(-Z)\" for a clamped face); `loads` — "
                     "[{\"ref\": face/hole, \"force\": N, \"direction\": \"-Z\" | [x,y,z]}, {\"ref\": …, \"force\": "
-                    "[fx,fy,fz]}, {\"ref\": …, \"pressure\": MPa (pushes on the face)}] (a force is spread over the "
-                    "referenced faces); gravity=true adds self weight. analysis=\"static\" (default): von Mises "
-                    "stress, safety factor against yield, displacement and support reactions; \"frequency\": natural "
-                    "frequencies and mode shapes (loads are not used; needs the material density); \"buckling\": "
-                    "buckling load factors of the given loads. Several parts: parts=[\"Base\", \"Bracket\"] with "
-                    "bonded=[[\"Base.face(+Z)\", \"Bracket.face(-Z)\"], …] — face/hole pairs on two parts that touch "
-                    "and are glued, clamped or pressed together (CalculiX *TIE); supports and loads may be on any of "
-                    "the parts. Material from project.json parts or material={\"E\": MPa, \"nu\": …, \"yield\": MPa, "
-                    "\"density\": g/cm³} / a material name. The case is saved in fea.json under `case` "
-                    "(default 'default') — re-run it by name; checks.json fea_safety / fea_stress / fea_displacement "
-                    "(static), fea_frequency (first natural frequency ≥ min Hz) and fea_buckling (lowest positive "
-                    "buckling factor ≥ min) use the latest result and go stale when the model or case changes (release "
-                    "re-solves stale cases). Limits: linear elastic, small deflections, rigid supports, bonded faces "
-                    "never slide or separate (no contact, no bolt preload).",
+                    "[fx,fy,fz]}, {\"ref\": hole, \"bearing\": N, \"direction\": …} (a pin, screw, shaft or bearing "
+                    "in a hole only pushes, on the side of the wall it presses against; \"d\" picks the diameter of a "
+                    "stepped hole), {\"ref\": …, \"pressure\": MPa (pushes on the face)}] (a force is spread over the "
+                    "referenced faces, so across a hole it also pulls on the far side: use bearing there); "
+                    "gravity=true adds self weight. analysis=\"static\" (default): von Mises and principal stresses, "
+                    "safety factor against yield (a brittle material is judged on its largest principal stress), "
+                    "displacement and support reactions; \"frequency\": natural frequencies and mode shapes (loads "
+                    "are not used; needs the material density; upper bounds, as the mass a part carries is not in the "
+                    "analysis); \"buckling\": buckling load factors of the given loads. Several parts: "
+                    "parts=[\"Base\", \"Bracket\"] with bonded=[[\"Base.face(+Z)\", \"Bracket.face(-Z)\"], …] — "
+                    "face/hole pairs on two parts that touch and are glued, clamped or pressed together (CalculiX "
+                    "*TIE); supports and loads may be on any of the parts. Material from project.json parts or "
+                    "material={\"E\": MPa, \"nu\": …, \"yield\": MPa, \"density\": g/cm³, \"brittle\": true|false} / "
+                    "a material name. The case is saved in fea.json under `case` (default 'default') — re-run it by "
+                    "name; checks.json fea_safety / fea_stress / fea_displacement (static), fea_frequency (first "
+                    "natural frequency ≥ min Hz) and fea_buckling (lowest positive buckling factor ≥ min) use the "
+                    "latest result, go stale when the model or case changes (release re-solves stale cases) and fail "
+                    "on a quantity that has not converged between the two meshes unless the check sets "
+                    "\"accept_unconverged\": true. Limits: linear elastic, small deflections, rigid supports, bonded "
+                    "faces never slide or separate (no contact, no bolt preload).",
      "inputSchema": _obj({"project": _PROJECT, "case": {"type": "string", "description": "Load case name (fea.json)."},
                           "part": {"type": "string", "description": "Part label (default: the only part)."},
                           "parts": {"type": "array", "items": {"type": "string"},
@@ -2825,9 +2845,12 @@ TOOLS = [
                           "gravity": {"type": "boolean"},
                           "material": {"type": ["string", "object"]},
                           "mesh_size": {"type": "number", "description": "Element size in mm (default from the part)."},
-                          "refine": {"type": "boolean", "description": "Also solve on a finer mesh: default only when "
-                                                                       "the first mesh is small; true forces it, false "
-                                                                       "skips it."},
+                          "refine": {"type": "boolean", "description": "The second mesh that shows convergence: by "
+                                     "default a finer one, or a coarser one when the first is large; true forces the "
+                                     "finer one; false solves once (fea_* checks on that result then fail)."},
+                          "support_margin": {"type": "number", "description": "How far from a support (mm) the "
+                                             "\"away from the supports\" stress starts (default from the part: its "
+                                             "thinnest wall, at most 2/3 of its thinnest dimension)."},
                           "save": {"type": "boolean", "description": "Save the case in fea.json (default true)."},
                           "params": {"type": "object", "description": "What-if parameter overrides: builds a variant "
                                      "and solves it without touching params.json, the saved case or its result."},

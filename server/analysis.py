@@ -71,6 +71,7 @@ _SKIP_TYPES = ("Sketcher::", "Spreadsheet::", "TechDraw::", "App::Origin", "App:
                "App::Part", "Part::Part2DObject", "App::LocalCoordinateSystem", "Assembly::")
 _GROUPS = ("App::Part", "App::DocumentObjectGroup", "Assembly::AssemblyObject", "Assembly::JointGroup")
 IGNORE_VISIBILITY = False      # set by the GUI drawing worker
+DATUMS = {}                    # {part label: {letter: reference}} from tolerances.json, for Part.datum(A) (the workers set it)
 
 
 def has_shape(o):
@@ -688,8 +689,30 @@ def _select(o, sel, label):
     m = re.match(r"^frame\((\w+)\)$", sel)
     if m:
         return Entity("frame", label, obj=o, placement=get_frame(o, m.group(1)))
+    m = re.match(r"^datum\(\s*(\w+)\s*\)$", sel)
+    if m:
+        return _datum(o, m.group(1))
     raise RefError("unknown selector '%s' — use FaceN/EdgeN/VertexN, face(+Z, at=…), holes, "
-                   "holes(d=3.4)[0], bosses(d=22)[0] (shafts, pilots, pins), frame(name)" % sel)
+                   "holes(d=3.4)[0], bosses(d=22)[0] (shafts, pilots, pins), frame(name), datum(A)" % sel)
+
+
+def _datum(o, letter):
+    """Part.datum(A): the datum feature tolerances.json names for that letter on that part."""
+    mine = DATUMS.get(o.Label) or {}
+    if letter not in mine:
+        if mine:
+            raise RefError("datum %s is not defined on %s in tolerances.json (it has %s)" % (
+                letter, o.Label, ", ".join(sorted(mine))))
+        raise RefError("%s has no datums in tolerances.json: add \"datums\": {\"%s\": \"%s.face(-Z)\"} under "
+                       "parts.%s" % (o.Label, letter, o.Label, o.Label))
+    target = str(mine[letter])
+    if re.search(r"\.datum\(", target):
+        raise RefError("datum %s of %s names another datum (%s): give the feature itself" % (letter, o.Label, target))
+    e = resolve(o.Document, target)
+    if getattr(e, "obj", None) is None or e.obj.Label != o.Label:
+        raise RefError("datum %s of %s is %s, which is not on %s" % (letter, o.Label, target, o.Label))
+    e.label = "%s.datum(%s) (%s)" % (o.Label, letter, e.label)
+    return e
 
 
 # ----------------------------------------------------------------- measure

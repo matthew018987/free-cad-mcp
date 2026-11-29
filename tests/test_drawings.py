@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Drawings (drawing_worker.py, drawing_support.py): real dimension
 values on read, create ops + FcSource, verified edit dimensions (no Y mirror,
-face and view-vertex refs, outside placement, Radius, remove cleanup, note
-size), scale strings and paper planning, notes (units, chamfer vs break edges,
+face and view-vertex refs, parallel faces square to each other, outside
+placement, Radius, remove cleanup, note size), scale strings and paper planning, notes (units, chamfer vs break edges,
 print compensation, wrapping), turned parts, drawing numbers, sheet_status,
 export and FCBak cleanup; pockets, slots, steps and cut-outs (size, location,
 depth, corner radii, patterns), turned parts in SECTION A-A (bores, fits,
@@ -187,6 +187,17 @@ body = fc.body("Cover")
 fc.pad(body, fc.sketch(body, "XY", fc.rect(80, 50), name="Sk"), 10, name="Base")
 fc.pocket(body, fc.sketch(body, "XY", fc.rrect(60, 30, r=4), name="UnderSk"), 6, reverse=True, name="Under")
 """
+# a bore through the middle of both Z faces: the nearest point of the top face to the bottom face's centre is
+# on the bore's rim, so a dimension between the faces once ran there (31.953) and still said "verified ✓".
+# A3 at 2:1, the Left view 6 mm right of the Front view: a vertical dimension added to the Front view by default
+# once went 8 mm right of its outline, inside the Left view, which hid its text
+HOUSING = """P = fc.params()
+body = fc.body("Housing")
+fc.pad(body, fc.sketch(body, "XY", fc.rect(60, 60), name="Sk"), 30, reverse=True, name="Block")
+fc.holes(body, on=fc.face(body, "+Z"), at=[(0, 0)], spec="Ø22 H7", depth="through", name="Bore")
+fc.holes(body, on=fc.face(body, "+Z"), at=fc.rect_pattern(40, 40), spec="M5 tapped", depth=10, name="Taps")
+fc.pocket(body, fc.sketch(body, "XY", fc.rect(12, 8, center=(0, 24)), name="PocketSk"), 8, name="Pocket")
+"""
 # D2 · turned parts with internal features: a counterbored bush, a tapped + H7 seat adapter, a sleeve with an
 # internal groove and chamfered bore mouths (Part API)
 BUSH = """P = fc.params()
@@ -274,6 +285,24 @@ def anchors(txt, pred):
     return out
 
 
+def anchors_of(txt, name):
+    """drawing read lines → the model coordinates of dimension name's anchors, [{axis: value}, …]."""
+    m = re.search(r"^\s*dim\s+%s\s.*?anchors (.*)$" % re.escape(name), txt, re.M)
+    return [dict((k, float(v)) for k, v in re.findall(r"(\w)=(-?[\d.]+)", a))
+            for a in re.findall(r"\(([^)]*)\)", m.group(1))] if m else []
+
+
+def view_boxes(txt):
+    """drawing read lines → {view: ((x, y) centre, (x0, y0, x1, y1) outline box)}, page mm."""
+    return {m[0]: ((float(m[1]), float(m[2])), tuple(float(v) for v in m[3:])) for m in re.findall(
+        r"^\s*view\s+(\S+)\s.*? at \((-?[\d.]+), (-?[\d.]+)\)\s+box \((-?[\d.]+), (-?[\d.]+)\)–\((-?[\d.]+), "
+        r"(-?[\d.]+)\)", txt, re.M)}
+
+
+def overlap(a, b):
+    return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+
+
 def fc_source(fcstd, page_hint=None):
     """The FcSource JSON of the (first) page stored in an FCStd file, or {}."""
     import html
@@ -342,6 +371,7 @@ try:
     project("chamfered", CHAMFERED, cnc, {})
     project("window", WINDOW, {"process": "laser", "material": {"name": "5052 aluminium"}}, {})
     project("under", UNDER, cnc, {})
+    project("housing", HOUSING, cnc, {})
     turning = {"process": "turning", "material": {"name": "CuSn8 bronze"}}
     project("bush", BUSH, turning, {})
     project("seat", SEAT, turning, {})
@@ -353,8 +383,8 @@ try:
     c = Client(tmp)
     c.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})
     for p in ("plate4", "gusset", "spacer", "printed", "shaft", "flange", "centre", "mover", "taps", "pin", "rail",
-              "disc", "conveyor-v2", "pair", "pockets", "tray", "slots", "chamfered", "window", "under", "bush", "seat",
-              "sleeve", "bent", "dome") + (("ubracket", ) if HAS_SHEET_METAL else ()):
+              "disc", "conveyor-v2", "pair", "pockets", "tray", "slots", "chamfered", "window", "under", "housing",
+              "bush", "seat", "sleeve", "bent", "dome") + (("ubracket", ) if HAS_SHEET_METAL else ()):
         err, txt, _ = c.tool("build", {"project": p, "views": []})
         check("%s builds" % p, not err and "BUILD ✓" in txt, txt[:600])
 
@@ -430,6 +460,42 @@ try:
           and "has no Vertex99" in txt and "valid ops:" in txt and not os.path.isfile(os.path.join(dd, "Plate.r03.FCStd")),
           txt)
     check("no FCBak files after edits", not [f for f in os.listdir(dd) if f.endswith(".FCBak")], os.listdir(dd))
+
+    print("edit: a dimension's default place clears the other views (the side with room)")
+    err, txt, _ = c.tool("drawing", {"project": "housing", "part": "Housing"})
+    check("housing drawn on A3 at 2:1", not err and "A3 ISO 5457 landscape, scale 2:1" in txt, txt)
+    zz = {"op": "add_dimension", "a": "Housing.face(-Z)", "b": "Housing.face(+Z)", "type": "DistanceY"}
+    err, txt, _ = c.tool("drawing", {"action": "edit", "project": "housing", "ops": [dict(zz, view="Front"),
+                                                                                    dict(zz, view="Left")]})
+    vb = view_boxes(txt)
+    fb, lb = vb.get("Front", ((0, 0), (0, 0, 0, 0)))[1], vb.get("Left", ((0, 0), (0, 0, 0, 0)))[1]
+    check("read lists each view's outline box on the page (Front: 60 × 30 at 2:1)", set(vb) == {
+        "Front", "Top", "Left", "Iso"} and abs(fb[2] - fb[0] - 120) < 0.05 and abs(fb[3] - fb[1] - 60) < 0.05, txt)
+    check("…the Left view's outline 6 mm right of the Front view's: no room for a dimension there",
+          abs(lb[0] - fb[2] - 6) < 0.5, vb)
+    placed = {m[3]: (m[0], float(m[1]), float(m[2])) for m in re.findall(
+        r"dimension (\S+) DistanceY \S+ ↔ \S+ verified ✓ 30\.000, at \((-?[\d.]+), (-?[\d.]+)\) mm from the (\w+) "
+        r"view centre, outside the outline \(move it", txt)}
+    check("both dimensions verified and placed by default with nothing in the way", not err and set(placed) == {
+        "Front", "Left"} and "⚠" not in txt, txt)
+    for vw, (name, x, y) in sorted(placed.items()):
+        if vw not in vb:
+            continue
+        (cx, cy), _ = vb[vw]
+        px, py = cx + x, cy + y
+        tb = (px - 4, py - 2.5, px + 4, py + 2.5)                    # its text "30", generously
+        hit = [v for v, (_, b) in vb.items() if v != vw and overlap(tb, b)]
+        check("…%s's text at page (%.1f, %.1f) is outside every other view's box, on the sheet" % (vw, px, py),
+              not hit and 20 < tb[0] and tb[2] < 410 and 10 < tb[1] and tb[3] < 287, (hit, vb))
+        near = [n for n, t, v, dx, dy, refs in dims_of(txt) if n != name and refs.startswith(vw + ".")
+                and overlap(tb, (cx + float(dx) - 3.5, cy + float(dy) - 2.5, cx + float(dx) + 3.5,
+                                 cy + float(dy) + 2.5))]
+        check("…and clear of the %s view's other dimension texts" % vw, not near, (near, txt))
+    if set(placed) == {"Front", "Left"} <= set(vb):
+        check("…the Front view's on its left, the next column out (the Left view is 6 mm right of it)",
+              vb["Front"][0][0] + placed["Front"][1] < vb["Front"][1][0] - 10, placed)
+        check("…the Left view's on its right, where there is room", vb["Left"][0][0] + placed["Left"][1]
+              > vb["Left"][1][2], placed)
 
     print("sheet_status and export (worker ops used by release)")
     import freecad_mcp as srv
@@ -763,6 +829,38 @@ try:
         {"op": "add_dimension", "view": "Top", "a": "Plate.holes(d=4.5)[0]", "b": "Plate.holes(d=4.5)[3]"}]})
     check("…an in-plane Top distance between two holes is the 3D distance (45 × 30 → 54.083)", not err
           and re.search(r"verified ✓ 54\.083", txt), txt)
+
+    print("add_dimension between two parallel faces: their distance square to them")
+    err, txt, _ = c.tool("drawing", {"project": "housing", "part": "Housing", "return_image": False})
+    check("housing with a bore through both Z faces is drawn", not err and re.search(r"dims\s+(\d+)/\1 verified", txt),
+          txt)
+    hd = os.path.join(tmp, "housing", "drawings")
+    zz = {"op": "add_dimension", "a": "Housing.face(-Z)", "b": "Housing.face(+Z)", "view": "Front"}
+    err, txt, _ = c.tool("drawing", {"action": "edit", "doc": os.path.join(hd, "Housing.FCStd"), "return_image": False,
+                                     "ops": [zz, dict(zz, type="Distance"), {
+                                         "op": "add_dimension", "a": "Housing.face(+Z)", "b": "Housing.face(+Z, at=-8)",
+                                         "view": "Left"}]})
+    check("faces 30 apart, no type: DistanceY 30 (it was a Distance to the bore's rim, 31.953, 'verified ✓')",
+          not err and re.search(r"DistanceY Housing\.face\(-Z\) ↔ Housing\.face\(\+Z\) verified ✓ 30\.000", txt)
+          and "31.953" not in txt, txt)
+    zy = re.search(r"dimension (\S+) DistanceY Housing\.face\(-Z\) ↔ Housing\.face\(\+Z\) verified ✓ 30\.000, at "
+                   r"\((-?[\d.]+), ", txt)
+    za = anchors_of(txt, zy.group(1)) if zy else []
+    check("…placed left of the Front view (the Left view leaves no room on its right) and anchored where the faces "
+          "end nearest it: the outline's left corners", zy and float(zy.group(2)) < 0
+          and sorted(p.get("x", 1e9) for p in za) == [-30, -30] and sorted(p.get("z", 1e9) for p in za) == [-30, 0],
+          (za, txt))
+    check("…type Distance: aligned along their normal, 30", re.search(
+        r"Distance Housing\.face\(-Z\) ↔ Housing\.face\(\+Z\) verified ✓ 30\.000", txt), txt)
+    check("…pocket floor ↔ top face: DistanceY 8", re.search(
+        r"DistanceY Housing\.face\(\+Z\) ↔ Housing\.face\(\+Z, at=-8\) verified ✓ 8\.000", txt), txt)
+    err, txt, _ = c.tool("drawing", {"action": "edit", "doc": os.path.join(hd, "Housing.r01.FCStd"), "ops": [
+        {"op": "add_dimension", "a": "Housing.face(-Z)", "b": "Housing.face(+Z)", "view": "Front", "type": "DistanceX"},
+        {"op": "add_dimension", "a": "Housing.face(-Z)", "b": "Housing.face(+Z)", "view": "Top"}]})
+    check("…DistanceX across them is refused, naming DistanceY", err and "DistanceX would not measure that; use "
+          "DistanceY" in txt and not os.path.isfile(os.path.join(hd, "Housing.r02.FCStd")), txt)
+    check("…so is the Top view, which sees them face-on, naming the views that see them edge-on",
+          "along the line of sight — use the Front or Left view" in txt, txt)
 
     def wcreate(proj, sheet, out=None):
         """drawing create through the worker (options the tool may not take), into <tmp>/<out>."""
