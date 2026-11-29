@@ -1399,7 +1399,9 @@ def gdt_card(name=None):
                   "Ⓛ least material · Ⓟ projected zone (tapped and press-fit holes) · Ⓔ envelope (on a size, "
                   "ISO 14405-1) · Ⓕ free state",
                   "  datums       A primary (3 points: what the part sits on) · B secondary (2: what locates it) · C "
-                  "tertiary (1: what stops rotation); letters without I, O and Q"]
+                  "tertiary (1: what stops rotation); letters without I, O and Q",
+                  "  in a project tolerances.json: datums and entries per part, checked by every build "
+                  "(guide(topic='tolerancing'))"]
         return "\n".join(lines)
     t = characteristic(name)
     if t == "size":
@@ -1422,6 +1424,10 @@ def gdt_card(name=None):
                      "joint='M5' gives the zone")
     if t == "angularity":
         lines.append("  the angle to the datum is a basic (framed) dimension")
+    example = {"plane": "Part.face(+Z)", "hole": "Part.holes(d=…)", "boss": "Part.bosses(d=…)"}.get(
+        c["on"][0], "Part.face(+Z)")
+    lines.append("  write it     tolerances.json: {\"id\": …, \"type\": \"%s\", \"feature\": \"%s\", \"tol\": …%s} "
+                 "(guide(topic='tolerancing'))" % (t, example, ", \"datums\": \"A\"" if c["datums"] != "none" else ""))
     return "\n".join(lines)
 
 
@@ -1565,3 +1571,222 @@ def assign_balloons(register, keys):
         if k not in out:
             retired[k] = v
     return out, {"next": nxt, "numbers": out, "retired": retired}
+
+
+# ------------------------------------------------------------------ tolerances.json
+
+SCHEME_FILE = "tolerances.json"
+_TOP_KEYS = ("parts", "stacks")
+_PART_KEYS = ("datums", "tolerances")
+
+
+def _did_you_mean(k, options):
+    c = difflib.get_close_matches(str(k), list(options), 1)
+    return " (did you mean %r?)" % c[0] if c else ""
+
+
+def load_scheme(raw):
+    """A parsed tolerances.json → {"parts": {label: {"datums": {letter: ref}, "entries": [normalized entry],
+    "bad": [{"id", "text"}], "problems": [finding]}}, "errors": [text], "stacks": {name: raw stack}}.
+    Never raises: whatever is malformed is reported, so one bad entry does not hide the others."""
+    out = {"parts": {}, "errors": [], "stacks": {}}
+    if not isinstance(raw, dict):
+        out["errors"].append("tolerances.json holds an object {\"parts\": {\"Housing\": {\"datums\": {…}, "
+                             "\"tolerances\": […]}}}, not a %s" % type(raw).__name__)
+        return out
+    for k in raw:
+        if k not in _TOP_KEYS:
+            out["errors"].append("unknown key %r in tolerances.json%s — its keys are parts and stacks" % (
+                k, _did_you_mean(k, _TOP_KEYS)))
+    parts = raw.get("parts", {})
+    if not isinstance(parts, dict):
+        out["errors"].append("parts is an object by part label: {\"Housing\": {\"datums\": {…}, \"tolerances\": […]}}")
+        parts = {}
+    stacks = raw.get("stacks", {})
+    if isinstance(stacks, dict):
+        out["stacks"] = stacks
+    else:
+        out["errors"].append("stacks is an object by stack name: {\"end-play\": {…}}")
+    for label, p in parts.items():
+        rec = {"datums": {}, "entries": [], "bad": [], "problems": []}
+        out["parts"][str(label)] = rec
+        if not isinstance(p, dict):
+            rec["problems"].append(_finding("error", "part", "parts.%s is an object {\"datums\": {…}, \"tolerances\": "
+                                            "[…]}" % label))
+            continue
+        for k in p:
+            if k not in _PART_KEYS:
+                rec["problems"].append(_finding("error", "part", "unknown key %r in parts.%s%s — a part has datums "
+                                                "and tolerances" % (k, label, _did_you_mean(k, _PART_KEYS))))
+        ds = p.get("datums", {})
+        if not isinstance(ds, dict):
+            rec["problems"].append(_finding("error", "datum-letter", "datums is an object {\"A\": \"%s.face(-Z)\", "
+                                            "\"B\": \"%s.holes(d=22)\"}" % (label, label)))
+            ds = {}
+        for letter, ref in ds.items():
+            if len(str(letter)) != 1 or str(letter) not in DATUM_LETTERS:
+                rec["problems"].append(_finding("error", "datum-letter", "datum %r: one capital letter A … Z, without "
+                                                "I, O and Q (ISO 5459 practice)" % (letter,)))
+            elif not isinstance(ref, str) or not ref.strip():
+                rec["problems"].append(_finding("error", "datum-letter", "datum %s needs its feature's reference, "
+                                                "e.g. \"%s.face(-Z)\" or \"%s.holes(d=22)\"" % (letter, label, label)))
+            elif re.search(r"\.datum\(", ref):
+                rec["problems"].append(_finding("error", "datum-letter", "datum %s names another datum (%s): give the "
+                                                "feature itself" % (letter, ref)))
+            else:
+                rec["datums"][str(letter)] = ref.strip()
+        ts = p.get("tolerances", [])
+        if not isinstance(ts, list):
+            rec["problems"].append(_finding("error", "part", "tolerances is a list of entries [{\"id\": …, \"type\": "
+                                            "…}, …]"))
+            ts = []
+        for i, t in enumerate(ts):
+            try:
+                rec["entries"].append(normalize(t))
+            except ToleranceError as ex:
+                eid = t.get("id") if isinstance(t, dict) and isinstance(t.get("id"), str) else "#%d" % (i + 1)
+                rec["bad"].append({"id": eid, "text": str(ex)})
+    return out
+
+
+def datum_refs(raw):
+    """{part label: {letter: reference}}: the well-formed datums of a parsed tolerances.json, for
+    Part.datum(A) references."""
+    return {lb: dict(p["datums"]) for lb, p in load_scheme(raw)["parts"].items() if p["datums"]}
+
+
+def parse_ra(v):
+    """A general surface requirement: 'Ra 3.2', '3.2' or 3.2 → 3.2 (µm). ToleranceError otherwise."""
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        x = float(v)
+    else:
+        m = re.match(r"^\s*(?:Ra\s*)?(\d+(?:\.\d*)?|\.\d+)\s*(?:µm|um)?\s*$", str(v or ""), re.I)
+        if not m:
+            raise ToleranceError("a general surface is written 'Ra 3.2' (µm, ISO 21920-1), got %r" % (v,))
+        x = float(m.group(1))
+    if not x > 0:
+        raise ToleranceError("a general surface needs an Ra above 0 µm, got %r" % (v,))
+    return x
+
+
+def general_spec(project, label=None, process=None):
+    """(general tolerance, general surface Ra in µm or None) for a part with a scheme. cnc and turning
+    parts take ISO 2768-mK (docs/tolerancing-plan.md §10, decision 3): a spec that names no geometrical
+    class gets K. The general surface is parts.<Part>.general_surface, else drawing.general_surface,
+    else Ra 3.2 on cnc and turning parts (the note their drawings already carry)."""
+    project = project or {}
+    d = project.get("drawing") or {}
+    gt = str(d.get("general_tolerance") or "ISO 2768-m").strip()
+    if process in ("cnc", "turning") and "2768" in gt and not standards.parse_general_geometric(gt):
+        gt += "K"
+    pc = ((project.get("parts") or {}).get(label) or {}) if label else {}
+    gs = pc.get("general_surface", d.get("general_surface"))
+    if gs in (None, ""):
+        return gt, (3.2 if process in ("cnc", "turning") else None)
+    return gt, parse_ra(gs)
+
+
+# ISO 1101 characteristic → the capability kind it is judged on (standards.CAPABILITY)
+CAPABILITY_KIND = {"straightness": "form", "flatness": "form", "roundness": "form", "cylindricity": "form",
+                   "parallelism": "orientation", "perpendicularity": "orientation", "angularity": "orientation",
+                   "position": "position", "coaxiality": "position", "symmetry": "position",
+                   "circular_runout": "runout", "total_runout": "runout"}
+_GENERAL_GEOMETRIC = ("straightness", "flatness", "perpendicularity", "symmetry", "circular_runout")
+PROCESS_WORDS = {"cnc": "CNC milling", "turning": "CNC turning", "fdm": "FDM printing", "sla": "resin printing",
+                 "laser": "laser cutting", "sheet": "sheet metal work"}
+
+
+def _cap_value(kind, v):
+    if kind == "it":
+        return "IT%d" % int(round(v))
+    if kind == "ra":
+        return "Ra %s" % _g(v)
+    if kind == "linear":
+        return "±%s" % _g(v)
+    if kind == "position":
+        return "⌀%s" % _g(v)
+    return _g(v) + (" per 100 mm" if kind in ("form", "orientation") else "")
+
+
+def _asks(e, feature, nominal):
+    """(capability kind, value, length) of one entry: what it asks of the process."""
+    t = e["type"]
+    if t == "size":
+        if e.get("class"):
+            return [("it", standards.parse_class(e["class"])[1], None)]
+        if e.get("limits"):
+            lo, hi = e["limits"]
+            return [("linear", (float(hi) - float(lo)) / 2, None)]
+        if nominal is None:
+            return []
+        up, lo = size_deviations(e, nominal)
+        return [("linear", (up - lo) / 2, None)]
+    if t == "surface":
+        return [("ra", e["ra"], None)] if e.get("ra") is not None else []
+    kind = CAPABILITY_KIND.get(t) or ("position" if e.get("datums") else "form")       # profiles
+    return [(kind, e["tol"], (feature or {}).get("length"))]
+
+
+def _tighter_than_general(e, feature, nominal, general, general_ra):
+    """Whether an entry asks more than the general tolerance or surface would (what a quote prices). A
+    characteristic ISO 2768-2 has no general value for (position, profile …) always counts."""
+    t = e["type"]
+    if t == "surface":
+        return e.get("ra") is None or general_ra is None or e["ra"] < general_ra - 1e-9
+    if t == "size":
+        if nominal is None or not general or float(nominal) < 0.5:
+            return True
+        try:
+            g = standards.general_tolerance(general, nominal)
+            up, lo = size_deviations(e, nominal)
+        except (ValueError, ToleranceError):
+            return True
+        return (up - lo) < 2 * g - 1e-9
+    length = (feature or {}).get("length")
+    if t in _GENERAL_GEOMETRIC and general and standards.parse_general_geometric(general) and length:
+        try:
+            return e["tol"] < standards.general_geometric(general, t, length) - 1e-9
+        except ValueError:
+            return True
+    return True
+
+
+def capability_findings(items, process, table=None, general=None, general_ra=None):
+    """The scheme's cost for its process (rule: standards.CAPABILITY, overridden by project.json
+    dfm.capability): a finding for each requirement tighter than the process holds at standard price, and
+    one counting the characteristics tighter than the general tolerance or finer than the general surface,
+    which is what quoting systems price. items: [{"entry", "feature", "nominal", "where"}] of entries
+    without errors. Returns [{"severity": "info" | "warn", "message", "code"}]."""
+    proc = str(process or "").strip().lower()
+    if proc not in standards.CAPABILITY or not items:
+        return []
+    words = PROCESS_WORDS.get(proc, proc)
+    out, tight = [], 0
+    for it in items:
+        e, f, nom = it["entry"], it.get("feature") or {}, it.get("nominal")
+        if _tighter_than_general(e, f, nom, general, general_ra):
+            tight += 1
+        for kind, v, length in _asks(e, f, nom):
+            try:
+                level, _ = standards.capability(proc, kind, v, length, table)
+                std, fine, op = standards.capability_rule(proc, kind, table)
+            except ValueError:
+                continue
+            if level == "standard":
+                continue
+            head = "%s %s on %s" % (e["id"], entry_text(e, f, it.get("datums"), nom), it.get("where") or "the part")
+            if level == "precision":
+                out.append({"severity": "info", "code": "capability", "message": "%s: tighter than typical %s (%s): "
+                            "precision work, expect a price premium" % (head, words, _cap_value(kind, std))})
+            elif level == "special":
+                out.append({"severity": "warn", "code": "capability", "message": "%s: beyond typical %s (%s at best): "
+                            "needs %s, expect a price premium" % (head, words, _cap_value(kind, fine), op)})
+            else:
+                out.append({"severity": "warn", "code": "capability", "message": "%s: finer than %s reaches (%s at "
+                            "best): machine or finish the feature after, or relax it" % (
+                                head, words, _cap_value(kind, fine))})
+    gen = " or the general surface Ra %s" % _g(general_ra) if general_ra else ""
+    out.append({"severity": "info", "code": "tolerance_count", "message": "%d of %d toleranced characteristics %s "
+                "tighter than the general tolerance %s%s: each one is priced and inspected (rule)" % (
+                    tight, len(items), "is" if tight == 1 else "are", general or "", gen)})
+    return out

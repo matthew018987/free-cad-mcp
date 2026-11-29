@@ -5,7 +5,8 @@ reports `✓ / ✗` with the measured value, and `release` refuses while any che
 fails. Write one check per requirement in `requirements.md`. References use the
 same syntax as `measure`: `Bracket`, `Bracket.face(+Z)`, `Bracket.face(+X+Y)`,
 `Bracket.holes(d=3.4)`, `Bracket.holes(d=3.4)[0]`, `Motor.frame(mount)`,
-`[x,y,z]`, `plane(z=8)`, `axis([x,y,z],[dx,dy,dz])`.
+`Housing.datum(A)` (the datum feature `tolerances.json` names), `[x,y,z]`,
+`plane(z=8)`, `axis([x,y,z],[dx,dy,dz])`.
 
 Every check takes `"id"` (unique) and `"type"`, and may take `"note"`.
 

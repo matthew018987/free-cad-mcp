@@ -561,7 +561,11 @@ workflow never depends on path mapping.
 basic dimensions), surface texture (ISO 21920-1) and tolerance stack-ups (worst case, RSS, allocation, the
 bolted-joint rule) from a per-project `tolerances.json`, checked on every build, drawn on the sheets with stable
 balloon numbers, priced in `check_manufacturing` and listed for inspection in the release. Its stdlib core
-(`server/tolerancing.py`, with the `lookup_standard` gdt / joint / surface keys) is built; the rest follows.
+(`server/tolerancing.py`, with the `lookup_standard` gdt / joint / surface keys) is built, and so is the scheme
+in the loop (M6.2, `server/scheme.py`): `tolerances.json` resolved against every build with each rule ✓/⚠/✗,
+`inspect(level="tolerances")`, `Part.datum(A)` as a reference, the model's fits as implicit entries, the
+file as a revision input, and tolerance capability in `check_manufacturing`. Stack-ups, drawings and the
+release outputs follow.
 
 **FEA fixes** (planned in [fea-plan.md](fea-plan.md)): a review of M5 against benchmarks beyond beams. Phase 1
 is built: results carry the analysis method and solver versions and go stale when those change; meshes are the
@@ -595,7 +599,8 @@ package first) follow.
 | `tests/test_analysis.py` … `test_evals_plugin.py` | Hardening suites per area: analysis (123), drawings (115), manufacture/standards (116), worker/fclib (110), server (245), reload addon (46), evals/plugin (66) |
 | `tests/test_features.py` | fc.faces, shell, draft, linear / polar patterns, mirror (holes matched on every copy, pattern of a pattern), fasteners (volumes, seating, check_fit stack-ups), lookup_standard(fastener) |
 | `server/fea.py`, `tests/test_fea.py`, `tests/test_fea_benchmarks.py` | FEA (static, frequency, buckling): case setup on a copy of the part, gmsh mesh, CalculiX solve, result summary, plot; tests against beam theory, and benchmarks where parts fail: a hole in a pulled strip (stress concentration), a thick tube under pressure (Lamé), a lug pulled by a pin (bearing load) |
-| `server/tolerancing.py`, `tests/test_tolerancing.py` | Tolerancing core (stdlib, tested without FreeCAD): requirement parsing and the scheme rules, feature control frame / datum / surface texture SVGs, stack-ups (worst case, RSS, Monte Carlo, contributions, IT allocation), the bolted-joint rule, inspection rows and stable balloon numbers; `lookup_standard` gdt / joint / surface (78 checks) |
+| `server/tolerancing.py`, `tests/test_tolerancing.py` | Tolerancing core (stdlib, tested without FreeCAD): requirement parsing and the scheme rules, feature control frame / datum / surface texture SVGs, stack-ups (worst case, RSS, Monte Carlo, contributions, IT allocation), the bolted-joint rule, inspection rows and stable balloon numbers; `lookup_standard` gdt / joint / surface; reading `tolerances.json`, the general requirements, tolerance capability (87 checks) |
+| `server/scheme.py`, `tests/test_scheme.py`, `tests/fixtures/gdtlab/` | The tolerancing scheme in the build: `tolerances.json` resolved against the document (datums, features, sizes between two faces, the model's fits as implicit entries), every rule, the report section, `inspect(level="tolerances")`, `Part.datum(A)`, capability findings for `check_manufacturing`; the fixture's `bad_tolerances.json` triggers every rule (31 checks) |
 | `scripts/build_plugin.py` | Builds and validates `dist/` (plugin zip, `.mcpb`, generated `claude plugin eval` suite) |
 | `freecad-addon/` | MCP Reload addon + macro |
 | `evals/` | 14 eval cases, fixtures, `mcp_cli.py` (tools from a shell), `run_case.py` (setup / brief / grade) |

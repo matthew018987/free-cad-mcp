@@ -54,6 +54,7 @@ import fileutil  # noqa: E402
 import manufacture as mf  # noqa: E402
 import render as rd  # noqa: E402
 import scene as sc  # noqa: E402
+import scheme as sch  # noqa: E402
 import standards  # noqa: E402
 from analysis import (_axis_name, _axis_point, _canon, _is_concave, _pt, detect_holes, fmt,  # noqa: E402
                       _num, global_placement, global_shape, has_shape, is_result, results, role)
@@ -812,8 +813,8 @@ def history_lock(pdir):
 
 def inputs_sha1(pdir, overrides=None, variant=None):
     """sha1 over everything a build reads: model.py, params/checks/project/
-    drawings JSON (without the server's "_sheets" bookkeeping), every file
-    under refs/, the overrides and the variant."""
+    drawings/tolerances JSON (drawings without the server's "_sheets"
+    bookkeeping), every file under refs/, the overrides and the variant."""
     h = hashlib.sha1()
 
     def add(rel, p):
@@ -823,7 +824,7 @@ def inputs_sha1(pdir, overrides=None, variant=None):
                 h.update(chunk)
         h.update(b"\0")
 
-    for rel in ("model.py", "params.json", "checks.json", "project.json", "drawings.json"):
+    for rel in INPUT_FILES:
         p = os.path.join(pdir, rel)
         if not os.path.isfile(p):
             continue
@@ -993,11 +994,18 @@ def _build(args, pdir, model, waited):
         fl, fr, fea_stale = fea_checks(pdir, project, [c for c in checks if c not in geo], doc)
         check_lines += fl
         check_res += fr
+    tol = None                                   # tolerances.json resolved against this build
+    scheme = sch.read(pdir) if not args.get("skip_checks") else None
+    if scheme is not None:
+        try:
+            tol = sch.resolve(doc, project, scheme)
+        except Exception as e:  # noqa: BLE001
+            tol = {"errors": ["could not resolve the scheme: %s: %s" % (type(e).__name__, e)], "parts": []}
     report = {"objects": recs, "sketches": sks, "errors": errs, "params": params,
               "warnings": list(fc._ctx.warnings), "script_error": script_err, "checks": check_res,
               "variant": variant, "overrides": args.get("params") or {}, "time": elapsed,
               "rev": rev, "inputs_sha1": in_sha, "results": _json_safe(fc._ctx.results),
-              "reads": reads}
+              "reads": reads, "tolerances": sch.summary(tol) if tol else None}
 
     rdir = os.path.join(pdir, ".history", rev)
     os.makedirs(rdir, exist_ok=True)
@@ -1013,11 +1021,15 @@ def _build(args, pdir, model, waited):
     n_warn = len(report["warnings"]) + sum(1 for s in sks if not s["full"])
     ok = n_err == 0
     n_pass = sum(1 for c in check_res if c["ok"])
-    lines = ["BUILD %s  %s%s  %s  %.1f s   (%d error%s · %d warning%s%s)" % (
+    tol_bad = sch.problems(tol) if tol else 0
+    tol_n = sum(len(p["records"]) for p in tol["parts"]) if tol else 0
+    lines = ["BUILD %s  %s%s  %s  %.1f s   (%d error%s · %d warning%s%s%s)" % (
         "✓" if ok else "✗", name, " [%s]" % variant if variant else "", rev, elapsed,
         n_err, "" if n_err == 1 else "s", n_warn, "" if n_warn == 1 else "s",
         (" · checks %d/%d%s" % (n_pass, len(check_res), "" if n_pass == len(check_res) else " ✗"))
-        if check_res else "")]
+        if check_res else "",
+        (" · tolerances %d/%d%s" % (tol_n - sum(p["counts"]["error"] for p in tol["parts"]), tol_n,
+                                    " ✗" if tol_bad else "")) if tol else "")]
     lines += ["note     " + n for n in notes]
     if script_err:
         lines.append("script error")
@@ -1038,6 +1050,8 @@ def _build(args, pdir, model, waited):
     if check_lines:
         lines.append("checks   (checks.json)")
         lines += check_lines
+    if tol:
+        lines += sch.report_lines(tol)
     if errs:
         lines.append("errors")
         lines += ["  %s: %s" % (n, e) for n, e in errs]
@@ -1082,10 +1096,12 @@ def _build(args, pdir, model, waited):
     return {"text": "\n".join(lines), "images": images,
             "data": {"ok": ok, "rev": rev, "fcstd": out_fc, "checks_passed": n_pass, "checks": len(check_res),
                      "inputs_sha1": in_sha, "reads": report["reads"], "reused": bool(reuse), "prev_rev": prev_rev,
-                     "results": report["results"], "fea_stale": fea_stale}}
+                     "results": report["results"], "fea_stale": fea_stale,
+                     "tolerance_problems": tol_bad if tol else None}}
 
 
-SNAPSHOT_FILES = ("model.py", "params.json", "checks.json", "project.json", "drawings.json")
+INPUT_FILES = ("model.py", "params.json", "checks.json", "project.json", "drawings.json", sch.FILE)
+SNAPSHOT_FILES = INPUT_FILES
 _OUTPUT_DIRS = ("build", "out", ".history", "release", "drawings")
 
 
@@ -1777,8 +1793,14 @@ def op_inspect(args):
                 uses.append("  %s.%s = %s" % (o.Label, p, e))
         lines.append("expressions (%d)" % len(uses))
         lines += uses[:200]
+    elif level == "tolerances":
+        scheme = sch.read(args.get("project_dir"))
+        if scheme is None:
+            raise UserError("no %s in %s: a part's datums and tolerances go there (guide(topic='tolerancing'))" % (
+                sch.FILE, args.get("project_dir") or "this project — pass project"))
+        lines += sch.inspect_lines(sch.resolve(doc, project, scheme))
     else:
-        raise UserError("level must be summary | object | sketch | params | changes")
+        raise UserError("level must be summary | object | sketch | params | changes | tolerances")
     return {"text": "\n".join(lines), "images": []}
 
 
@@ -1980,7 +2002,12 @@ def op_dfm(args):
     objs = _parts(doc, args.get("objects"))
     if not objs:
         raise UserError("no manufactured (non-reference) solids to check")
-    res = [mf.dfm(o, part_process(project, o.Label, args.get("process")), project) for o in objs]
+    scheme = sch.read(args.get("project_dir"))
+    tol = sch.resolve(doc, project, scheme) if scheme else None
+    res = []
+    for o in objs:
+        proc = part_process(project, o.Label, args.get("process"))
+        res.append(mf.dfm(o, proc, project, extra=sch.dfm_findings(tol, o.Label, proc, project) if tol else None))
     lines = ["MANUFACTURABILITY  %d part(s)" % len(res)]
     for r in res:
         lines += mf.dfm_lines(r)
@@ -2325,6 +2352,10 @@ def main():
     t0 = time.time()
     try:
         fn = OPS[req["op"]]
+        try:                                    # Part.datum(A) in every reference this request resolves
+            an.DATUMS = sch.datum_refs((req.get("args") or {}).get("project_dir"))
+        except Exception:  # noqa: BLE001
+            an.DATUMS = {}
         out = fn(req.get("args") or {})
         resp = {"ok": True}
         resp.update(out)
