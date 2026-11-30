@@ -5,8 +5,9 @@ reports `✓ / ✗` with the measured value, and `release` refuses while any che
 fails. Write one check per requirement in `requirements.md`. References use the
 same syntax as `measure`: `Bracket`, `Bracket.face(+Z)`, `Bracket.face(+X+Y)`,
 `Bracket.holes(d=3.4)`, `Bracket.holes(d=3.4)[0]`, `Motor.frame(mount)`,
-`Housing.datum(A)` (the datum feature `tolerances.json` names), `[x,y,z]`,
-`plane(z=8)`, `axis([x,y,z],[dx,dy,dz])`.
+`Housing.datum(A)` (the datum feature `tolerances.json` names),
+`Housing.holes(d=22).floor` (a blind bore's or counterbore's flat bottom),
+`[x,y,z]`, `plane(z=8)`, `axis([x,y,z],[dx,dy,dz])`.
 
 Every check takes `"id"` (unique) and `"type"`, and may take `"note"`.
 
@@ -35,6 +36,8 @@ Every check takes `"id"` (unique) and `"type"`, and may take `"note"`.
 | `fea_displacement` | `case`, `max` (mm), `part`, `accept_unconverged` | max displacement ≤ max |
 | `fea_frequency` | `case` (a frequency case), `min` (Hz), `accept_unconverged` | first natural frequency ≥ min |
 | `fea_buckling` | `case` (a buckling case), `min`, `accept_unconverged` | lowest positive buckling load factor ≥ min |
+| `stackup` | `stack` (a stack in `tolerances.json`), `method` (`worst_case` default, `rss`, `monte_carlo`), `min` / `max` (mm; when absent, those of another `stackup` check of the same stack), `max_out_pct` (rss, monte_carlo) | the chain closes on the model's gap and its worst case (rss: mean ± 3σ) lies within min … max; with `max_out_pct`, the share of assemblies out of min … max is at most that many % (monte_carlo: default 0.27) |
+| `joint_fit` | `a`, `b` (the two parts' hole patterns), `screw` (e.g. `"M5"`; default from the holes' spec), `mount` (`floating`: clearance holes in both; `fixed`: one tapped or pressed), `max_offset` (0.01), `allow_unmatched` | the bolted-joint rule at the patterns' position zones (Ⓜ): floating each ≤ H − F, fixed the two together ≤ H − F (H the clearance hole, F the screw's major Ø); a pattern without a position entry counts with its general tolerance as ⌀2√2·t; and every hole lines up with one of the other pattern as modelled |
 
 The `fea_*` checks read the latest `analyze` result for their case; on a
 multi-part case the static ones judge every part (each against its own yield)
@@ -46,6 +49,13 @@ did not converge between the case's two meshes, or when the case was solved
 on one mesh (`refine=false`): `"accept_unconverged": true` on the check is
 the explicit way to pass it anyway, and its value then says so. See
 `references/fea.md`.
+
+`stackup` and `joint_fit` read `tolerances.json` (its `stacks` and the parts'
+position entries) and need no solver, so every build evaluates them. A stack
+whose links don't meet fails with the place where its chain breaks; checks are
+worst case unless they say `rss` (RSS at ±3σ, Cp 1, or the link's own `cp`).
+`stackup(stack=…)` reports a stack in full and allocates its tolerances. See
+`references/tolerancing.md` → Stack-ups.
 
 What counts as a hole: a concave cylinder that wraps at least half a turn,
 with any concave cones on the same axis (countersinks, drill points). Fillets,
@@ -86,7 +96,11 @@ Examples:
    "concave": true, "count": 4},
   {"id": "chamfers", "type": "face_count", "object": "Spacer", "surface": "cone", "count": 4},
   {"id": "envelope", "type": "bbox", "object": "Bracket", "max": [60, 40, 55]},
-  {"id": "mass", "type": "mass", "object": "Bracket", "max_g": 40}
+  {"id": "mass", "type": "mass", "object": "Bracket", "max_g": 40},
+  {"id": "end-play", "type": "stackup", "stack": "end-play", "min": 0.05, "max": 0.30},
+  {"id": "end-play-rss", "type": "stackup", "stack": "end-play", "method": "rss", "max_out_pct": 0.27},
+  {"id": "cover-screws", "type": "joint_fit", "a": "Cover.holes(d=5.5)", "b": "Housing.holes(d=4.2)",
+   "screw": "M5", "mount": "fixed"}
 ]
 ```
 

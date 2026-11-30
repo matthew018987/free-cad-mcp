@@ -1,0 +1,6 @@
+{
+  "bore_depth": {"value": 10.2, "unit": "mm", "source": "first layout: the seat as deep as the bearing plus 3.2"},
+  "spigot": {"value": 3, "unit": "mm", "source": "cover spigot length into the bore"},
+  "bearing_lift": {"value": 0, "unit": "mm", "source": "the bearing seated on the floor"},
+  "cover_pitch": {"value": 40, "unit": "mm", "source": "the housing's M5 pattern"}
+}

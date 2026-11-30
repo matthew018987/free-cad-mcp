@@ -389,9 +389,10 @@ def _count(part):
 
 
 def problems(res):
-    """Number of errors: file, part and entry level (what a release refuses on)."""
+    """Number of errors: file, part and entry level, and stacks that do not resolve or close (stackup.summaries,
+    set by the build)."""
     return len(res["errors"]) + sum(sum(1 for f in p["problems"] if f["level"] == "error") + p["counts"]["error"]
-                                    for p in res["parts"])
+                                    for p in res["parts"]) + sum(1 for s in res.get("stacks") or [] if not s["ok"])
 
 
 # ------------------------------------------------------------------ text
@@ -439,6 +440,7 @@ def report_lines(res):
             for f in r["findings"]:
                 lines.append("    %s %-10s %-22s %s" % (MARK["error" if f["level"] == "error" else "warn"],
                                                        r["entry"]["id"], _text(r, p["datums"]), f["text"]))
+    lines += ["  " + s["line"] for s in res.get("stacks") or []]
     return lines
 
 
@@ -466,6 +468,9 @@ def inspect_lines(res):
             for f in r["findings"]:
                 lines.append("      %s %s (%s)" % (MARK["error" if f["level"] == "error" else "warn"], f["text"],
                                                   f["rule"]))
+    if res.get("stacks"):
+        lines.append("STACKS  (stackup(stack=…) reports one in full)")
+        lines += ["  " + s["line"] for s in res["stacks"]]
     return lines
 
 
@@ -481,7 +486,10 @@ def summary(res):
                          "feature": (r["feature"] or {}).get("desc"), "nominal": r["nominal"],
                          "source": r["entry"].get("source", ""), "implicit": bool(r["entry"].get("implicit")),
                          "status": r["status"], "findings": r["findings"]} for r in p["records"]]}
-    return {"file": FILE, "errors": res["errors"], "problems": problems(res), "parts": parts}
+    out = {"file": FILE, "errors": res["errors"], "problems": problems(res), "parts": parts}
+    if res.get("stacks"):
+        out["stacks"] = res["stacks"]
+    return out
 
 
 def dfm_findings(res, label, process, project=None):

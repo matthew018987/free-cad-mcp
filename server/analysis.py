@@ -637,7 +637,11 @@ def _select(o, sel, label):
                        "at=%s (%s)" % (_g(x), "%s=%s" % (k, _g(x * (1 if ax[0] == "+" else -1))) if k else
                                        "centre (%s)" % _pt(c)) for x, c in offs))
         return Entity("face", lab, obj=o, shape=hits[0][3])
-    m = re.match(r"^(holes|bosses)(?:\((.*?)\))?(?:\[(\d+)\])?$", sel)
+    m = re.match(r"^(holes|bosses)(?:\((.*?)\))?(?:\[(\d+)\])?(\.floor)?$", sel)
+    if m and m.group(4):
+        if m.group(1) != "holes":
+            raise RefError("floor is the flat bottom of a hole: Part.holes(d=22).floor — bosses have none")
+        return _floor(o, _select(o, sel[:-len(".floor")], label), _kw_d(m.group(2)), shape)
     if m:
         what = m.group(1)
         comp_only = []                       # holes whose modelled Ø (not their design Ø) equals d=
@@ -693,7 +697,65 @@ def _select(o, sel, label):
     if m:
         return _datum(o, m.group(1))
     raise RefError("unknown selector '%s' — use FaceN/EdgeN/VertexN, face(+Z, at=…), holes, "
-                   "holes(d=3.4)[0], bosses(d=22)[0] (shafts, pilots, pins), frame(name), datum(A)" % sel)
+                   "holes(d=3.4)[0], holes(d=22).floor (a bore's flat bottom), bosses(d=22)[0] (shafts, pilots, "
+                   "pins), frame(name), datum(A)" % sel)
+
+
+def _kw_d(args):
+    """The d= of a holes(...) selector's arguments, or None."""
+    if not args:
+        return None
+    _, kw = _parse_args(args)
+    return float(kw["d"]) if "d" in kw else None
+
+
+def _floor_of(h, shape, want_d=None):
+    """(face, offset along the axis) of hole h's flat floor: the planar face square to its axis at the closed end
+    of its Ø want_d portion (default its largest Ø), facing out of the hole — the bottom of a blind bore, the
+    shoulder of a counterbore or a stepped bore. RefError saying why there is none."""
+    a, p = h["axis"], h["point"]
+    segs = {}
+    for dd, s0, s1 in h["segments"]:
+        k = round(dd, 3)
+        lo, hi = segs.get(k, (s0, s1))
+        segs[k] = (min(lo, s0), max(hi, s1))
+    k = next((x for x in sorted(segs) if want_d is not None and abs(x - want_d) < 0.011), max(segs))
+    s0, s1 = segs[k]
+    lo, hi = h["span"]
+    top = abs(s1 - hi) < 1e-4 and h["opens"] in ("both", "+")      # this Ø reaches the open end towards +axis
+    bot = abs(s0 - lo) < 1e-4 and h["opens"] in ("both", "-")
+    where = "the Ø%s hole at (%s)" % (fmt(k, 3), _pt(h["at"]))
+    if top == bot:
+        raise RefError("%s has no floor: %s" % (where, "it runs through at that Ø" if top else
+                                                "that Ø is open at neither end (an internal groove)"))
+    t, n = (s0, a) if top else (s1, a * -1)
+    r = k / 2.0
+    q = p + a * t
+    probe = q + _perp(a) * (r - min(0.05, r / 4.0))
+    for f in shape.Faces:
+        if f.Surface.__class__.__name__ != "Plane":
+            continue
+        u0, u1, v0, v1 = f.ParameterRange
+        if f.normalAt((u0 + u1) / 2, (v0 + v1) / 2).dot(n) < 1 - 1e-6 or abs((f.CenterOfMass - q).dot(a)) > 1e-4:
+            continue
+        if f.isInside(probe, 1e-4, True):
+            return f, (q.dot(a))
+    raise RefError("%s has no flat floor where its Ø%s ends (a drill point or a cone): measure its bottom with "
+                   "face(…, at=…) instead" % (where, fmt(k, 3)))
+
+
+def _floor(o, e, want_d, shape):
+    """Part.holes(…).floor: the floor of the hole, or the common floor plane of a pattern."""
+    floors = [_floor_of(h, shape, want_d) for h in e.holes]
+    f0, off0 = floors[0]
+    a0 = e.holes[0]["axis"]
+    if any(abs(abs(h["axis"].dot(a0)) - 1) > 1e-6 or abs(off - off0) > 1e-4 for h, (_, off) in zip(e.holes, floors)):
+        raise RefError("%s: the %d holes' floors lie at different depths (%s): pick one, e.g. holes(…)[0].floor" % (
+            e.label, len(floors), ", ".join(_g(off) for _, off in floors)))
+    idx = next((i for i, g in enumerate(shape.Faces) if g.isSame(f0)), None)
+    lab = "%s.Face%s (floor%s)" % (o.Label, idx + 1 if idx is not None else "?",
+                                   " of %d holes, one plane" % len(floors) if len(floors) > 1 else "")
+    return Entity("face", lab, obj=o, shape=f0)
 
 
 def _datum(o, letter):

@@ -55,7 +55,9 @@ import manufacture as mf  # noqa: E402
 import render as rd  # noqa: E402
 import scene as sc  # noqa: E402
 import scheme as sch  # noqa: E402
+import stackup as stk  # noqa: E402
 import standards  # noqa: E402
+import tolerancing as tl  # noqa: E402
 from analysis import (_axis_name, _axis_point, _canon, _is_concave, _pt, detect_holes, fmt,  # noqa: E402
                       _num, global_placement, global_shape, has_shape, is_result, results, role)
 
@@ -986,12 +988,15 @@ def _build(args, pdir, model, waited):
     checks = load_json(os.path.join(pdir, "checks.json"), []) or []
     if isinstance(checks, dict):
         checks = checks.get("checks", [])
-    check_lines, check_res, fea_stale = [], [], []
+    check_lines, check_res, fea_stale, tchecks = [], [], [], []
     if checks and not args.get("skip_checks"):
         clr = float(((project.get("clearance") or {}).get("default_min_mm")) or 0.0)
-        geo = [c for c in checks if not (isinstance(c, dict) and str(c.get("type", "")).startswith("fea_"))]
+        # stackup and joint_fit read the tolerancing scheme: they run once it is resolved, below
+        tchecks = [c for c in checks if isinstance(c, dict) and c.get("type") in stk.CHECK_TYPES]
+        geo = [c for c in checks if not (isinstance(c, dict) and (str(c.get("type", "")).startswith("fea_")
+                                                                  or c.get("type") in stk.CHECK_TYPES))]
         check_lines, check_res = an.evaluate_checks(doc, geo, dens, clr)
-        fl, fr, fea_stale = fea_checks(pdir, project, [c for c in checks if c not in geo], doc)
+        fl, fr, fea_stale = fea_checks(pdir, project, [c for c in checks if c not in geo and c not in tchecks], doc)
         check_lines += fl
         check_res += fr
     tol = None                                   # tolerances.json resolved against this build
@@ -1001,6 +1006,18 @@ def _build(args, pdir, model, waited):
             tol = sch.resolve(doc, project, scheme)
         except Exception as e:  # noqa: BLE001
             tol = {"errors": ["could not resolve the scheme: %s: %s" % (type(e).__name__, e)], "parts": []}
+    if tchecks or (tol is not None and (scheme or {}).get("stacks")):
+        ctx = stk.Context(doc, project, scheme, tol)
+        if tchecks:
+            tlines, tres = stk.evaluate_checks(ctx, tchecks, checks)
+            check_lines += tlines
+            check_res += tres
+        if tol is not None and scheme.get("stacks"):
+            try:
+                tol["stacks"] = stk.summaries(ctx)
+            except Exception as e:  # noqa: BLE001
+                tol["stacks"] = [{"name": "?", "ok": False, "line": "stacks could not be evaluated: %s: %s" % (
+                    type(e).__name__, e)}]
     report = {"objects": recs, "sketches": sks, "errors": errs, "params": params,
               "warnings": list(fc._ctx.warnings), "script_error": script_err, "checks": check_res,
               "variant": variant, "overrides": args.get("params") or {}, "time": elapsed,
@@ -1798,7 +1815,13 @@ def op_inspect(args):
         if scheme is None:
             raise UserError("no %s in %s: a part's datums and tolerances go there (guide(topic='tolerancing'))" % (
                 sch.FILE, args.get("project_dir") or "this project — pass project"))
-        lines += sch.inspect_lines(sch.resolve(doc, project, scheme))
+        res = sch.resolve(doc, project, scheme)
+        if scheme.get("stacks"):
+            try:
+                res["stacks"] = stk.summaries(stk.Context(doc, project, scheme, res))
+            except Exception as e:  # noqa: BLE001
+                res["stacks"] = [{"name": "?", "ok": False, "line": "stacks could not be evaluated: %s" % e}]
+        lines += sch.inspect_lines(res)
     else:
         raise UserError("level must be summary | object | sketch | params | changes | tolerances")
     return {"text": "\n".join(lines), "images": []}
@@ -2338,10 +2361,153 @@ def op_analyze(args):
     return {"text": "\n".join(lines), "images": [png] if png else [], "data": _json_safe(res)}
 
 
+def _stack_target(args, name, pdir):
+    """(min, max) of the stack's target band: target=[min, max], else the stack's stackup checks in
+    checks.json; None without either."""
+    t = args.get("target")
+    if t is not None:
+        if not isinstance(t, (list, tuple)) or len(t) != 2 or not all(
+                x is None or (isinstance(x, (int, float)) and not isinstance(x, bool)) for x in t):
+            raise UserError("target is the gap's band [min, max] in mm, e.g. [0.05, 0.30] (null for an open side)")
+        if t[0] is not None and t[1] is not None and t[0] > t[1]:
+            raise UserError("target [min, max]: min %s is above max %s" % (t[0], t[1]))
+        return None if t[0] is None and t[1] is None else tuple(None if x is None else float(x) for x in t)
+    if not name:
+        return None
+    checks = load_json(os.path.join(pdir, "checks.json"), []) or []
+    checks = checks.get("checks", []) if isinstance(checks, dict) else checks
+    try:
+        lo, hi = stk.stack_limits(name, checks if isinstance(checks, list) else [])
+    except ValueError as e:
+        raise UserError(str(e))
+    return None if lo is None and hi is None else (lo, hi)
+
+
+def op_stackup(args):
+    """Rebuild (cheap when nothing changed), then a 1D tolerance stack-up: a stack of tolerances.json by name,
+    merged with any given fields (direction, gap, links, cp, radius), or the chain auto proposes from the
+    contacts; worst case, RSS (and Monte Carlo), shares, allocation against the target; save writes the
+    stack back (inline tolerances become scheme entries). params: a what-if on a variant, never saved."""
+    pdir = args["project_dir"]
+    project = _project(args)
+    scheme = sch.read(pdir)
+    if scheme is not None and any("not valid JSON" in e for e in scheme.get("errors") or []):
+        raise UserError("; ".join(scheme["errors"]))
+    name = args.get("stack")
+    saved = ((scheme or {}).get("stacks") or {}).get(name) if name else None
+    given = {k: args[k] for k in ("direction", "gap", "links") if args.get(k) is not None}
+    auto = bool(args.get("auto"))
+    if name and saved is None and not given:
+        try:
+            stk.named_stack(stk.Context(None, project, scheme, None), name)
+        except tl.ToleranceError as e:
+            raise UserError("%s — to define it, pass direction, gap and links (or auto=true with direction and gap)"
+                            % e)
+    if saved is not None and not isinstance(saved, dict):
+        try:
+            tl.normalize_stack(name, saved)
+        except tl.ToleranceError as e:
+            raise UserError("tolerances.json: %s" % e)
+    raw = dict(saved) if isinstance(saved, dict) else {}
+    raw.update(given)
+    if auto and "links" not in given:
+        raw.pop("links", None)
+    if not raw:
+        raise UserError("stackup needs a stack: stack=<a name in tolerances.json \"stacks\">, or direction, gap and "
+                        "links (auto=true proposes the links)")
+    try:
+        st = tl.normalize_stack(name or "stack", raw, need_links=not auto)
+    except tl.ToleranceError as e:
+        raise UserError(str(e))
+    method = args.get("method") or "worst_case"
+    if method not in tl.STACK_METHODS:
+        raise UserError("method is worst_case, rss or monte_carlo (got %r)" % method)
+    spec = _stack_target(args, name, pdir)
+    whatif = args.get("params") or None
+    save = args.get("save")
+    if save is None:
+        save = bool(name) and not whatif
+    if save and not name:
+        raise UserError("save needs stack=<name>: the name to keep the stack under in tolerances.json")
+    notes = []
+    if save and whatif:
+        save = False
+        notes.append("a what-if is never saved")
+    b = op_build(dict({"project_dir": pdir, "params": whatif or {}, "views": [], "force": False, "skip_checks": True},
+                      **({"variant": "stackup"} if whatif else {})))
+    bd = b.get("data") or {}
+    if not bd.get("ok"):
+        raise UserError("the build has errors — fix them before a stack-up:\n" + b.get("text", ""))
+    params = dict(fc._ctx.param_values or {})
+    doc = load_doc(bd["fcstd"])
+    try:
+        tolres = sch.resolve(doc, project, scheme) if scheme else None
+    except Exception:  # noqa: BLE001 — the links that need it say what is missing
+        tolres = None
+    ctx = stk.Context(doc, project, scheme, tolres)
+    head = []
+    try:
+        if auto:
+            prop = stk.propose(ctx, st)
+            if "ambiguous" in prop:
+                lines = ["STACKUP %s  along %s  %s   auto: %d chains through the contacts are as short — none chosen" % (
+                    name or "(unnamed)", st["direction"], bd.get("rev"), len(prop["ambiguous"]))]
+                for k, (ch, links) in enumerate(zip(prop["ambiguous"], prop["options"]), 1):
+                    lines.append(" %d  %s" % (k, ch))
+                    lines.append("    links=%s" % json.dumps(links, ensure_ascii=False))
+                lines.append("Pick the chain the function runs through and pass its links (nothing was saved).")
+                return {"text": "\n".join(lines), "images": [],
+                        "data": {"stack": name, "rev": bd.get("rev"), "ambiguous": prop["options"]}}
+            st = dict(st, links=prop["links"])
+            head.append("auto       %s  (the shortest chain through the contacts along %s)" % (
+                prop["chain"], st["direction"]))
+        methods = ("worst_case", "rss") + (("monte_carlo",) if method == "monte_carlo" else ())
+        alloc = (method if method != "monte_carlo" else "worst_case") if args.get("allocate") and spec else None
+        ev = stk.evaluate(ctx, st, spec, methods, allocate=alloc)
+    except (tl.ToleranceError, an.RefError) as e:
+        raise UserError(str(e))
+    if not name:
+        ev["name"] = "(unnamed)"
+    lines = stk.report(ctx, ev, rev=bd.get("rev"), params=params).splitlines()
+    if whatif:
+        head.append("what-if    params %s — built as variant 'stackup'; params.json and tolerances.json are "
+                    "unchanged" % ", ".join("%s=%s" % kv for kv in sorted(whatif.items())))
+    lines[1:1] = head
+    if args.get("allocate") and not spec:
+        lines.append("allocate   needs a target band: target=[min, max], or a stackup check on this stack with min "
+                     "and max")
+    saved_now, moved = False, []
+    if save:
+        try:
+            saved_now, moved = stk.save_stack(pdir, st)
+        except (tl.ToleranceError, ValueError, OSError) as e:
+            raise UserError("the stack was computed but not saved: %s" % e)
+        if saved_now:
+            lines.append("saved      tolerances.json stacks.%s%s — a design input: the next build is a new revision" % (
+                name, " · %s moved into the scheme" % ", ".join(moved) if moved else ""))
+    lines += ["note       " + n for n in notes]
+    res = ev["result"]
+    data = {"stack": name, "rev": bd.get("rev"), "direction": st["direction"], "gap": ev["gap"],
+            "nominal": res["nominal"], "closes": ev["closes"], "breaks": ev["breaks"], "spec": res.get("spec"),
+            "ok": res.get("ok"), "worst_case": res["worst_case"], "rss": res.get("rss"),
+            "monte_carlo": res.get("monte_carlo"), "share": res["share"], "saved": saved_now, "moved": moved,
+            "links": [{k: l[k] for k in ("name", "part", "nominal", "sign", "lower", "upper", "source", "desc",
+                                         "fixed")} for l in res["links"]],
+            "links_json": [tl.link_json(l) for l in st["links"]]}
+    al = ev.get("allocation")
+    if al:
+        data["allocation"] = {k: al.get(k) for k in ("grade", "used", "band", "fixed_used", "coarser", "move", "ok",
+                                                     "why", "shift")}
+        if al.get("result"):
+            data["allocation"]["result"] = {"min": al["result"]["min"], "max": al["result"]["max"]}
+    return {"text": "\n".join(lines), "images": [], "data": _json_safe(data)}
+
+
 OPS = {"probe": op_probe, "build": op_build, "run_script": op_run_script,
        "inspect": op_inspect, "render": op_render, "measure": op_measure,
        "check_fit": op_check_fit, "section": op_section, "export": op_export, "dfm": op_dfm,
-       "release_prepare": op_release_prepare, "analyze": op_analyze, "release_finish": op_release_finish}
+       "release_prepare": op_release_prepare, "analyze": op_analyze, "release_finish": op_release_finish,
+       "stackup": op_stackup}
 
 
 def main():

@@ -419,6 +419,52 @@ check("…a chain that does not close says so", "chain closes ✗ (model gap 0.2
     "x", T.analyse(ex), closure=0.25))
 check("links: a sign of ±1, ordered deviations", "sign" in err_of(L, "x", 1, 0, 0, 0.1)
       and "below" in err_of(L, "x", 1, 1, 0.1, -0.1))
+brk = T.stack_text("end-play", T.analyse(ex, (0.05, 0.30)), closure=0.12, breaks=["A at z −10.120 ≠ B at z −10.200"])
+check("…a chain that breaks: chain ✗ first in the header, the break under the gap, and it does not close",
+      brk.splitlines()[0].startswith("STACKUP end-play  chain ✗ · worst case ✗") and "chain closes ✗ (model gap 0.120)"
+      in brk and "\n           ✗ A at z −10.120 ≠ B at z −10.200\n" in brk, brk)
+check("…the RSS line states its model: Cp per stack or link, uniform links",
+      "(normal, Cp 1.33)" in T.stack_text("x", T.analyse([dict(l, cp=1.33) for l in ex], (0.05, 0.3)))
+      and "(normal and uniform, Cp per link)" in T.stack_text("x", T.analyse(
+          [dict(ex[0], cp=1.33), dict(ex[1], dist="uniform"), ex[2]], (0.05, 0.3))), "")
+
+print("stack definitions (tolerances.json \"stacks\")")
+SD = {"direction": "+Z", "gap": ["Bearing.face(+Z)", "Cover.face(-Z)"],
+      "links": ["Bearing.width", {"entry": "Housing.depth", "fixed": True},
+                {"id": "spigot", "part": "Cover", "from": "Cover.datum(A)", "to": "Cover.face(-Z)", "tol": "±0.02"},
+                {"part": "Cover", "from": "Cover.datum(A)", "to": "Cover.face(+Z)"}], "cp": 1.33}
+sd = T.normalize_stack("end play", SD)
+check("a stack: named entries (Part.id, split at the last dot), inline links, options, stack-level Cp",
+      [l["kind"] for l in sd["links"]] == ["entry", "entry", "inline", "inline"]
+      and [l["name"] for l in sd["links"]] == ["Bearing.width", "Housing.depth", "Cover.spigot", "Cover.end-play-4"]
+      and sd["links"][1]["fixed"] is True and sd["links"][2]["tol"] == "±0.02" and sd["cp"] == 1.33
+      and T.entry_name("My.Part.depth") == ("My.Part", "depth"), sd)
+check("…written back as tolerances.json has it", T.stack_json(sd) == SD and T.stack_json(
+    T.normalize_stack("s", T.stack_json(sd))) == SD, T.stack_json(sd))
+
+
+def stack_err(**kw):
+    return err_of(T.normalize_stack, "s", dict(SD, **kw))
+
+
+check("…every malformed part names its field",
+      "direction is the axis" in stack_err(direction="up") and "three numbers" in stack_err(direction=[0, 1])
+      and "gap is the two faces" in stack_err(gap=["a"]) and "links is a list" in stack_err(links=[])
+      and "name a scheme entry as Part.id" in stack_err(links=["depth"])
+      and "unknown field 'too' (did you mean 'to'?)" in stack_err(links=[{"part": "C", "from": "x", "too": "y"}])
+      and "tol '0.1' not understood" in stack_err(links=[{"part": "C", "from": "x", "to": "y", "tol": "0.1"}])
+      and "is linked twice" in stack_err(links=["A.b", "A.b"])
+      and "unknown field 'linx' (did you mean 'links'?)" in err_of(T.normalize_stack, "s", {"direction": "+Z",
+                                                                                             "gap": ["a", "b"], "linx": []})
+      and "give both from and to" in stack_err(links=[{"entry": "A.b", "from": "x"}])
+      and "cp (the process capability" in stack_err(links=[{"entry": "A.b", "cp": 0}])
+      and "dist is" in stack_err(links=[{"entry": "A.b", "dist": "flat"}])
+      and "an inline link names its part" in stack_err(links=[{"from": "x", "to": "y"}]), "")
+check("…links may be left out only when they are to be proposed (auto), and the direction may be a vector",
+      T.normalize_stack("s", {"direction": [1, 1, 0], "gap": ["a", "b"]}, need_links=False)["links"] == []
+      and "links is a list" in err_of(T.normalize_stack, "s", {"direction": "+Z", "gap": ["a", "b"]}))
+check("general_linear: the ISO 2768-1 class of a general tolerance", T.general_linear("ISO 2768-mK") == "ISO 2768-m"
+      and T.general_linear("ISO 2768-f") == "ISO 2768-f")
 
 # ------------------------------------------------------------------------------------------- bolted joints
 print("bolted joints")
@@ -435,23 +481,27 @@ check("floating: ⌀0.5 each ✓, ⌀0.6 ✗; fixed: ⌀0.25 + ⌀0.25 ✓, ⌀0
       and not FC(0.3, 0.25, "M5", mount="fixed")[0])
 check("±0.2 on x and y is a ⌀0.566 position zone", close(T.equivalent_position(0.2), 0.565685, 1e-6))
 rep = T.joint_report("M5", mount="fixed")
-check("joint report: hole, screw, T, the fixed split with Ⓟ, and the align check that exists today",
+check("joint report: hole, screw, T, the fixed split with Ⓟ, and the joint_fit check that verifies it",
       "Ø5.5 H13 (5.5 … 5.68" in rep and "T = H − F = 0.5" in rep and "⌀0.25 Ⓟ" in rep and "floating (" not in rep
-      and "an align check in checks.json" in rep, rep)
+      and '"type": "joint_fit"' in rep and '"mount": "fixed"' in rep, rep)
 check("…bad clearance series and sizes are errors", "fine, normal or coarse" in err_of(T.joint, "M5", "tight")
       and "unknown metric size" in err_of(T.joint, "M7"))
 
 # what lookup_standard can print must point only at what the server does today: tolerances.json and its
-# build checks are built (M6.2); stack-ups and their checks arrive with M6.3
-UNBUILT = ("_fit\"", "fastener_fit", "joint_fit", "stackup", "stack-up")
+# build checks (M6.2), stack-ups with the stackup and joint_fit checks (M6.3); the drawing of the scheme
+# (frames, datum symbols, balloons) and the inspection list arrive with M6.4 and M6.5
+UNBUILT = ("fastener_fit", "balloon", "inspection.csv", "add_fcf", "add_datum")
 outputs = [T.gdt_card(n) for n in list(T.CHARACTERISTICS) + ["all", "size", "surface"]]
 outputs += [T.joint_report("M5", mount=m) for m in (None, "floating", "fixed")]
 outputs += [T.surface_report(s) for s in ["", "Ra 0.8", "Rz 6.3"] + sorted(S.CAPABILITY)]
 outputs += [S.general_tolerance_report("ISO 2768-mK", 40), S.general_tolerance_report("ISO 2768-2 K"),
             S.bearing_report("608")]
 leaks = [(u, o.splitlines()[0]) for o in outputs for u in UNBUILT if u in o]
-check("lookup outputs (%d) mention nothing that is not built yet: no stack-ups or their checks (M6.3)" % len(outputs),
-      not leaks, leaks)
+check("lookup outputs (%d) mention nothing that is not built yet: no drawn frames, balloons or inspection lists "
+      "(M6.4, M6.5)" % len(outputs), not leaks, leaks)
+check("…and the joint report names the joint_fit check (M6.3), for each mount",
+      all('"type": "joint_fit"' in T.joint_report("M5", mount=m) for m in (None, "floating", "fixed"))
+      and '"mount": "floating"' in T.joint_report("M5"), T.joint_report("M5"))
 check("…and the GD&T cards say where a requirement is written: tolerances.json, with a feature it applies to",
       all("tolerances.json" in T.gdt_card(n) for n in list(T.CHARACTERISTICS) + ["all"])
       and '"type": "flatness", "feature": "Part.face(+Z)"' in T.gdt_card("flatness")

@@ -97,6 +97,7 @@ the design playbook (the `guide` tool serves the same text).
 | `section` | 2D cross-section: areas, extents, in-plane gaps or overlaps, with a hatched plot |
 | `lookup_standard` | ISO clearance holes, threads, fasteners, inserts, ISO 286 fits, ISO 2768 tolerances, bearings, GD&T characteristics, bolted-joint position tolerances, surface texture by process, process rules |
 | `analyze` | FEA of one part or bonded parts (gmsh + CalculiX, bundled with FreeCAD): stress, safety factor, deflection, natural frequencies, buckling |
+| `stackup` | 1D tolerance stack-ups of `tolerances.json` against the model: the chain checked for closure, worst case, RSS and Monte Carlo, each tolerance's share, ISO 286 allocation, the chain proposed from the contacts |
 | `check_manufacturing` | Per-process checks: print orientation and overhangs, tool access and corner radii, bar stock, plate uniformity |
 | `drawing` | ISO part drawings: `create` (views, scale, verified dimensions, callouts, title block → PDF/SVG/DXF), `read`, `edit` |
 | `export` | STEP/IGES, 3MF/STL/OBJ, BREP and DXF/SVG profiles, each verified |

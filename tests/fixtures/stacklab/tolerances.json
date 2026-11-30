@@ -1,0 +1,36 @@
+{
+  "parts": {
+    "Housing": {
+      "datums": {"A": "Housing.face(-Z)", "B": "Housing.holes(d=22)"},
+      "tolerances": [
+        {"id": "A-flat", "type": "flatness", "feature": "Housing.datum(A)", "tol": 0.02},
+        {"id": "seat-perp", "type": "perpendicularity", "feature": "Housing.datum(B)", "tol": 0.02, "datums": "A"},
+        {"id": "seat-Ra", "type": "surface", "feature": "Housing.holes(d=22)", "ra": 1.6,
+         "source": "bearing housing seat"},
+        {"id": "depth", "type": "size", "between": ["Housing.face(+Z, at=-10.2)", "Housing.face(+Z)"],
+         "tol": "+0.05/0"},
+        {"id": "m5-tapped", "type": "position", "feature": "Housing.holes(d=4.2)", "tol": 0.25, "projected": 6,
+         "datums": "A B", "source": "fixed M5 with Cover (bolted-joint rule)"}
+      ]
+    },
+    "Cover": {
+      "datums": {"A": "Cover.face(-Z, contains=[25, 0, 0])"},
+      "tolerances": [
+        {"id": "A-flat", "type": "flatness", "feature": "Cover.datum(A)", "tol": 0.05},
+        {"id": "m5-clear", "type": "position", "feature": "Cover.holes(d=5.5)", "tol": 0.25, "material": "M",
+         "datums": "A"}
+      ]
+    },
+    "Bearing": {
+      "tolerances": [
+        {"id": "width", "type": "size", "between": ["Bearing.face(-Z)", "Bearing.face(+Z)"], "tol": "0/-0.12",
+         "source": "ISO 492 normal"}
+      ]
+    }
+  },
+  "stacks": {
+    "end-play": {"direction": "+Z", "gap": ["Bearing.face(+Z)", "Cover.face(-Z)"],
+                 "links": ["Bearing.width", "Housing.depth",
+                           {"id": "spigot", "part": "Cover", "from": "Cover.datum(A)", "to": "Cover.face(-Z)"}]}
+  }
+}

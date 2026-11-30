@@ -1,0 +1,4 @@
+[{"id": "end-play", "type": "stackup", "stack": "end-play", "method": "worst_case", "min": 0.05, "max": 0.30},
+ {"id": "end-play-rss", "type": "stackup", "stack": "end-play", "method": "rss", "max_out_pct": 0.27},
+ {"id": "cover-screws", "type": "joint_fit", "a": "Cover.holes(d=5.5)", "b": "Housing.holes(d=4.2)",
+  "screw": "M5", "mount": "fixed"}]
