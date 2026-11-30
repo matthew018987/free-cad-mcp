@@ -1,0 +1,2 @@
+{"name": "stacklab", "process": "cnc", "material": {"name": "6061-T6"},
+ "drawing": {"general_tolerance": "ISO 2768-m"}}

@@ -95,6 +95,8 @@ decide based on that evidence, not on how a picture looks.
   - `fea_safety` (min), `fea_stress`, `fea_displacement` (max),
     `fea_frequency` (min Hz), `fea_buckling` (min factor) on a saved `analyze`
     case — stale when the geometry or case changes, failing if not converged
+  - `stackup` (a functional gap such as end play, within min/max at its tolerances: a stack in
+    `tolerances.json`), `joint_fit` (a bolted joint's position zones and alignment)
 - **Gate:** show the user the key dimensions and checks as a compact table and
   get a yes before detailed modelling. Skip this only for trivial parts, small
   edits to an existing model, or if they told you to go ahead.
@@ -142,8 +144,7 @@ decide based on that evidence, not on how a picture looks.
   `fc.external_thread` for threads, and cross holes with
   `fc.holes(on="XZ", offset=+(r + 1), …)` (the hole drills back towards the
   axis; a build warning says when a hole removed no material). Put fits on the
-  steps that need them (`(12, 28, "k6")`): they go on the drawing with their
-  ISO 286 limits.
+  steps that need them (`(12, 28, "k6")`): they go on the drawing with their ISO 286 limits.
 - **Design for the process** (rules: `lookup_standard(process=…)`; details:
   `references/processes.md`): FDM — flat base, ≤ 45° overhangs, heat-set
   inserts rather than tapped plastic; CNC — radius internal vertical corners
@@ -165,8 +166,7 @@ decide based on that evidence, not on how a picture looks.
 After **every** build, read the whole report (also saved as `build/report.txt`):
 - Any `✗` feature, invalid solid, failed check or warning you can't explain
   **blocks** progress. **A failed feature can be invisible**: FreeCAD keeps
-  showing the last good shape. The report's feature list is authoritative, not
-  the render.
+  showing the last good shape. The report's feature list is authoritative, not the render.
 - Fix under-constrained sketches before release (release does not check them).
 - Read the Δ line: an unexpected volume or bbox change is an unintended edit.
 
@@ -191,8 +191,7 @@ on every build:
   only when parameters can't get there. Overrides are temporary: once you
   pick a value, write it into `params.json` (value, unit, source) and rebuild
   before drawings or release — `release` rebuilds from `params.json`.
-- Use `variant` when trying alternatives, then compare their reports side by
-  side.
+- Use `variant` when trying alternatives, then compare their reports side by side.
 - The revision (`rNNNN`) moves on only when the design inputs change (model,
   params, checks, project, drawing options, refs); rebuilding unchanged keeps it.
 - When a feature fails:
@@ -210,8 +209,7 @@ on every build:
   dimensions (size, location, depth, corner radii), hole/thread/fit callouts,
   SECTION A-A through turned parts with bores, a bend table and flat-pattern
   view for bent sheet, notes and the title block. **Every dimension is
-  measured against the model; any that don't match are removed and
-  reported.**
+  measured against the model; any that don't match are removed and reported.**
 - **Look at the preview.** Check it says what you'd tell a machinist. Add
   what's missing with options — remembered in `drawings.json` and reused by
   every later create and by `release` (`reset=true` clears them): `notes`,
@@ -236,8 +234,7 @@ on every build:
      passing, and no unported GUI edits.
   2. Requires every part to pass `check_manufacturing` for its process, and
      every `project.json` part/qty/process key to name a real part.
-  3. Exports each part for its process, each file verified (it stops if one
-     fails):
+  3. Exports each part for its process, each file verified (it stops if one fails):
      - FDM/SLA → 3MF + STL **already oriented for printing** + STEP
      - CNC/turning → STEP + PDF drawing
      - laser → DXF cut profile (1:1, mm) + SVG + STEP + PDF drawing;
@@ -261,8 +258,7 @@ on every build:
   user accepts the risk).
 - Final report to the user:
   - the zip path and what to send to which kind of supplier
-  - a **requirements traceability table** (requirement → how it's met →
-    evidence)
+  - a **requirements traceability table** (requirement → how it's met → evidence)
   - checks summary, mass, manufacturability warnings and open assumptions
 
 ---
@@ -337,6 +333,7 @@ any time with `inspect(level="changes")`.
 - **Tolerancing** (cnc and turning parts, any part with fits): datums, geometric
   tolerances, functional sizes and surface texture go in `tolerances.json`
   (`references/tolerancing.md`); every build checks it, the model's fits too.
+  Each functional gap gets a stack there: `stackup` (worst case first, then `allocate`).
 - **Print compensation is automatic.** FDM/SLA holes print undersize, so for
   parts made by `fdm`/`sla`, `fc.holes` enlarges clearance and plain holes (and
   their counterbores) by `project.json` → `dfm.hole_compensation_mm`
@@ -374,6 +371,7 @@ any time with `inspect(level="changes")`.
 | What the user changed in the GUI | `inspect(level="changes")` |
 | Printability / machinability / turnability | `check_manufacturing` |
 | Strength, stiffness, natural frequencies, buckling (FEA; one part or bonded parts) | `analyze` |
+| A gap at its tolerances: worst case, RSS, which tolerance to tighten, allocation | `stackup` |
 | ISO drawings: create / read / edit | `drawing` |
 | Individual files (STEP, 3MF, STL, DXF, SVG …), verified | `export` |
 | Everything a supplier needs, zipped | `release` |
@@ -391,6 +389,7 @@ any time with `inspect(level="changes")`.
 - `Motor.frame(mount)` — a named frame (its +Z acts as an axis against
   points, shapes and planes)
 - `Housing.datum(A)` — the datum feature `tolerances.json` names for A
+- `Housing.holes(d=22).floor` — the flat bottom of a blind bore or counterbore
 - `Bracket.Face6` — valid for the current revision only
 - `[x,y,z]` — a point; `plane(z=8)` — a plane; `axis([x,y,z],[dx,dy,dz])` — an axis
 
@@ -475,7 +474,7 @@ Read these when the task needs them (`${CLAUDE_SKILL_DIR}/references/…`, or `g
 - `references/troubleshooting.md`: build errors, refusals, assemblies, drawings, setup.
 - `references/fea.md`: load cases, frequency/buckling, bonded parts, reading results, limits.
 - `references/drawings.md`: what drawings show, options, ops, editing existing drawings.
-- `references/tolerancing.md`: `tolerances.json`: datums, GD&T, sizes, surfaces, rules.
+- `references/tolerancing.md`: `tolerances.json`: datums, GD&T, sizes, surfaces, rules, stack-ups.
 
 ---
 

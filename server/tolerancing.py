@@ -1235,14 +1235,27 @@ def _pct(x):
     return "%.0f %%" % (100 * x) if x >= 0.0995 else ("%.1f %%" % (100 * x) if x >= 0.000995 else "%.2g %%" % (100 * x))
 
 
-def stack_text(name, result, direction=None, rev=None, closure=None, alloc=None):
-    """The stack-up as the stackup tool and the release README show it."""
+def _rss_model(links):
+    """'normal, Cp 1', 'normal, Cp 1.33', 'normal and uniform, Cp per link': what the RSS line assumed."""
+    dists = sorted(set(l.get("dist") or "normal" for l in links))
+    cps = sorted(set(float(l.get("cp") or 1.0) for l in links if (l.get("dist") or "normal") == "normal"))
+    s = " and ".join(dists)
+    if cps:
+        s += ", Cp %s" % (_g(cps[0], 2) if len(cps) == 1 else "per link")
+    return s
+
+
+def stack_text(name, result, direction=None, rev=None, closure=None, alloc=None, breaks=None):
+    """The stack-up as the stackup tool and the release README show it. breaks: where the chain does not
+    meet (texts); with any, the chain does not close."""
     links, spec, ok = result["links"], result.get("spec"), result.get("ok") or {}
 
     def lim(lo, hi):
         return "%.3f … %.3f" % (lo, hi)
     verdict = " · ".join("%s %s" % ({"worst_case": "worst case", "rss": "RSS", "monte_carlo": "Monte Carlo"}[k],
                                     "✓" if ok[k] else "✗") for k in ("worst_case", "rss", "monte_carlo") if k in ok)
+    if breaks:
+        verdict = "chain ✗" + (" · " + verdict if verdict else "")
     target = ("  (%s … %s)" % tuple("" if x is None else _g(x, 3) for x in spec)) if spec else ""
     lines = ["STACKUP %s%s%s%s%s" % (name, "  along %s" % direction if direction else "", "  %s" % rev if rev else "",
                                      "  " + verdict if verdict else "", target)]
@@ -1253,15 +1266,16 @@ def stack_text(name, result, direction=None, rev=None, closure=None, alloc=None)
             tolerance_text(l["upper"], l["lower"]), l.get("source") or ""))
     g = "gap        %.3f" % result["nominal"]
     if closure is not None:
-        g += " · chain closes %s (model gap %.3f)" % ("✓" if abs(closure - result["nominal"]) < 1e-3 else "✗",
-                                                     closure)
+        closes = not breaks and abs(closure - result["nominal"]) < 1e-3
+        g += " · chain closes %s (model gap %.3f)" % ("✓" if closes else "✗", closure)
     lines.append(g)
+    lines += ["           ✗ %s" % b for b in breaks or []]
     wc = result["worst_case"]
     lines.append("worst case %s   %s" % (lim(wc["min"], wc["max"]), _side(wc["min"], wc["max"], spec)))
     if "rss" in result:
         r = result["rss"]
         lines.append("RSS ±3σ    %s   %s%s" % (lim(r["min"], r["max"]), _side(r["min"], r["max"], spec),
-                                              _outs(r, spec) + " (normal, Cp 1)" if spec else ""))
+                                              _outs(r, spec) + " (%s)" % _rss_model(links) if spec else ""))
     if "monte_carlo" in result:
         m = result["monte_carlo"]
         lines.append("Monte Carlo %s (0.135 … 99.865 %%, %d samples)%s" % (lim(m["min"], m["max"]), m["n"],
@@ -1318,6 +1332,201 @@ def allocation_lines(a):
             mv["link"], _g(mv["from"], 3), _g(mv["to"], 3), "worst case" if a["method"] == "worst_case" else "RSS",
             "%.3f … %.3f" % (a["result"]["min"], a["result"]["max"]), "✓" if a["ok"] else "✗"))
     return out
+
+
+# ------------------------------------------------------------------ stack definitions (tolerances.json "stacks")
+
+STACK_FIELDS = ("direction", "gap", "links", "cp", "radius", "note")
+LINK_OPTIONS = ("fixed", "cp", "dist", "radius", "note")
+ENTRY_LINK_FIELDS = ("entry", "from", "to") + LINK_OPTIONS
+INLINE_LINK_FIELDS = ("id", "part", "from", "to", "tol", "class", "limits") + LINK_OPTIONS
+STACK_METHODS = ("worst_case", "rss", "monte_carlo")
+_DIRECTION = re.compile(r"^(?:[+-]?[XYZ])+$")
+_ENTRY_ID = re.compile(r"^[A-Za-z0-9_-]+$")
+_STACK_HELP = ("a stack is {\"direction\": \"+Z\", \"gap\": [face, face], \"links\": [\"Part.id\", {\"part\": …, "
+               "\"from\": …, \"to\": …, \"tol\": …}, …]}")
+
+
+def entry_name(s, where="link"):
+    """'Housing.depth' → ('Housing', 'depth'): a scheme entry named from outside its part. ToleranceError
+    otherwise."""
+    s = str(s or "").strip()
+    part, dot, eid = s.rpartition(".")
+    if not dot or not part.strip() or not _ENTRY_ID.match(eid):
+        raise ToleranceError("%s %r: name a scheme entry as Part.id (\"Housing.depth\"), or write the link inline: "
+                             "{\"part\": \"Cover\", \"from\": \"Cover.datum(A)\", \"to\": \"Cover.face(-Z)\", "
+                             "\"tol\": \"±0.02\"}" % (where, s))
+    return part.strip(), eid
+
+
+def stack_slug(name):
+    """A stack name as an entry id prefix: 'end play' → 'end-play'."""
+    return re.sub(r"[^A-Za-z0-9_-]+", "-", str(name or "")).strip("-") or "stack"
+
+
+def _unknown(raw, allowed, where):
+    for k in raw:
+        if k not in allowed:
+            raise ToleranceError("%s: unknown field %r%s (fields: %s)" % (where, k, _did_you_mean(k, allowed),
+                                                                         ", ".join(allowed)))
+
+
+def _ref_text(v, what):
+    if not isinstance(v, str) or not v.strip():
+        raise ToleranceError("%s is a geometry reference such as \"Cover.face(-Z)\", got %r" % (what, v))
+    return v.strip()
+
+
+def _link_options(raw, where):
+    out = {}
+    for k in ("fixed", "radius"):
+        if raw.get(k) is not None:
+            if not isinstance(raw[k], bool):
+                raise ToleranceError("%s: %s is true or false" % (where, k))
+            out[k] = raw[k]
+    if raw.get("cp") is not None:
+        v = _num(raw["cp"], "%s: cp" % where)
+        if not v > 0:
+            raise ToleranceError("%s: cp (the process capability, 1 = ±3σ fills the tolerance) must be above 0" % where)
+        out["cp"] = v
+    if raw.get("dist") not in (None, ""):
+        if raw["dist"] not in ("normal", "uniform"):
+            raise ToleranceError("%s: dist is \"normal\" or \"uniform\"" % where)
+        out["dist"] = raw["dist"]
+    if raw.get("note") not in (None, ""):
+        out["note"] = str(raw["note"])
+    return out
+
+
+def normalize_link(raw, k=1, stack="stack"):
+    """One link of a stack → {kind: entry | inline, part, name, …}. A string or {"entry": …} names a scheme
+    entry (Part.id; "from"/"to" pick the features when the entry's own don't, e.g. one hole of a pattern); an
+    inline link is {"part", "from", "to", "tol"?, "id"?} (no tol: the part's general tolerance, or the standard
+    table of a bought-out bearing). Options: fixed, cp, dist, radius. ToleranceError naming the field."""
+    where = "%s links[%d]" % (stack, k)
+    if isinstance(raw, str):
+        part, eid = entry_name(raw, where)
+        return {"kind": "entry", "part": part, "id": eid, "name": "%s.%s" % (part, eid)}
+    if not isinstance(raw, dict):
+        raise ToleranceError("%s: a link is \"Part.id\" (a scheme entry) or an object {\"part\", \"from\", \"to\", "
+                             "\"tol\"}, got %r" % (where, raw))
+    if "entry" in raw:
+        _unknown(raw, ENTRY_LINK_FIELDS, where)
+        part, eid = entry_name(raw["entry"], where)
+        out = {"kind": "entry", "part": part, "id": eid, "name": "%s.%s" % (part, eid)}
+        if (raw.get("from") is None) != (raw.get("to") is None):
+            raise ToleranceError("%s: give both from and to (the link's two features), or neither" % where)
+        if raw.get("from") is not None:
+            out["from"], out["to"] = _ref_text(raw["from"], where + " from"), _ref_text(raw["to"], where + " to")
+        out.update(_link_options(raw, where))
+        return out
+    _unknown(raw, INLINE_LINK_FIELDS, where)
+    part = raw.get("part")
+    if not isinstance(part, str) or not part.strip():
+        raise ToleranceError("%s: an inline link names its part: {\"part\": \"Cover\", \"from\": …, \"to\": …}" % where)
+    out = {"kind": "inline", "part": part.strip(), "from": _ref_text(raw.get("from"), where + " from"),
+           "to": _ref_text(raw.get("to"), where + " to")}
+    if raw.get("id") is not None:
+        if not isinstance(raw["id"], str) or not _ENTRY_ID.match(raw["id"]):
+            raise ToleranceError("%s: id %r is a short name of letters, digits, - and _ (saving the stack makes it "
+                                 "the part's entry %s.<id>)" % (where, raw.get("id"), out["part"]))
+        out["id"] = raw["id"]
+    if any(raw.get(x) not in (None, "", []) for x in ("tol", "class", "limits")):
+        try:
+            p = parse_size(raw.get("tol"), raw.get("class"), raw.get("limits"))
+        except ToleranceError as e:
+            raise ToleranceError("%s: %s" % (where, e))
+        if p["kind"] == "class":
+            out["class"] = p["class"]
+        elif p["kind"] == "limits":
+            out["limits"] = list(p["limits"])
+        else:
+            out["tol"] = str(raw["tol"]).strip()
+    out["name"] = "%s.%s" % (out["part"], out.get("id") or "%s-%d" % (stack_slug(stack), k))
+    out.update(_link_options(raw, where))
+    return out
+
+
+def normalize_stack(name, raw, need_links=True):
+    """A stack ("stacks" in tolerances.json, or the stackup tool's arguments) → {name, direction (text or
+    [x, y, z]), gap: [ref, ref], links: [link], cp?, radius?, note?}. ToleranceError naming the field."""
+    where = "stack %s" % name
+    if not isinstance(raw, dict):
+        raise ToleranceError("%s: %s" % (where, _STACK_HELP))
+    _unknown(raw, STACK_FIELDS, where)
+    out = {"name": str(name)}
+    d = raw.get("direction")
+    if isinstance(d, (list, tuple)):
+        if len(d) != 3:
+            raise ToleranceError("%s: direction [x, y, z] has three numbers" % where)
+        v = [_num(x, "%s: direction" % where) for x in d]
+        if not any(abs(x) > 1e-12 for x in v):
+            raise ToleranceError("%s: direction must not be zero" % where)
+        out["direction"] = v
+    elif isinstance(d, str) and _DIRECTION.match(d.replace(" ", "").upper()):
+        out["direction"] = d.replace(" ", "").upper()
+    else:
+        raise ToleranceError("%s: direction is the axis the stack runs along: \"+Z\", \"-X\", \"+X+Y\" or [x, y, z]"
+                             % where + ("" if d is not None else " (missing)"))
+    g = raw.get("gap")
+    if not isinstance(g, (list, tuple)) or len(g) != 2:
+        raise ToleranceError("%s: gap is the two faces the gap lies between, first one first along the direction: "
+                             "[\"Bearing.face(+Z)\", \"Cover.face(-Z)\"]" % where)
+    out["gap"] = [_ref_text(g[0], where + " gap[0]"), _ref_text(g[1], where + " gap[1]")]
+    links = raw.get("links")
+    if links is None and not need_links:
+        links = []
+    if not isinstance(links, (list, tuple)) or (need_links and not links):
+        raise ToleranceError("%s: links is a list of the dimensions from one gap face to the other: [\"Bearing.width\", "
+                             "\"Housing.depth\", …] (stackup(auto=true) proposes them)" % where)
+    out["links"] = [normalize_link(x, i + 1, name) for i, x in enumerate(links)]
+    seen = set()
+    for l in out["links"]:
+        if l["name"] in seen:
+            raise ToleranceError("%s: %s is linked twice" % (where, l["name"]))
+        seen.add(l["name"])
+    opts = _link_options({k: raw.get(k) for k in ("cp", "radius", "note")}, where)
+    out.update(opts)
+    return out
+
+
+def link_json(l):
+    """A normalized link back as tolerances.json writes it: "Part.id", {"entry": …} or the inline object."""
+    opts = {k: l[k] for k in LINK_OPTIONS if k in l}
+    if l["kind"] == "entry":
+        if not opts and "from" not in l:
+            return l["name"]
+        out = {"entry": l["name"]}
+        if "from" in l:
+            out.update({"from": l["from"], "to": l["to"]})
+        out.update(opts)
+        return out
+    out = {}
+    if l.get("id"):
+        out["id"] = l["id"]
+    out.update({"part": l["part"], "from": l["from"], "to": l["to"]})
+    for k in ("tol", "class", "limits"):
+        if k in l:
+            out[k] = l[k]
+    out.update(opts)
+    return out
+
+
+def stack_json(st):
+    """A normalized stack back as tolerances.json writes it."""
+    out = {"direction": st["direction"], "gap": list(st["gap"]), "links": [link_json(l) for l in st["links"]]}
+    for k in ("cp", "radius", "note"):
+        if k in st:
+            out[k] = st[k]
+    return out
+
+
+def general_linear(general):
+    """The ISO 2768-1 part of a general tolerance: 'ISO 2768-mK' → 'ISO 2768-m'."""
+    try:
+        return "ISO 2768-%s" % standards.parse_general_class(general)
+    except ValueError:
+        return str(general)
 
 
 # ------------------------------------------------------------------ bolted joints
@@ -1381,7 +1590,9 @@ def joint_report(size, clearance="normal", mount=None, screw_d=None):
                          _g(r["T"]), _g(r["T"] / 2), _g(r["T"] / 2)))
     lines.append("  holes on the general tolerance: ±t on x and y is a ⌀%s·t zone (ISO 2768-m ±0.2 → ⌀%s)" % (
         _g(2 * math.sqrt(2), 3), _g(equivalent_position(0.2), 2)))
-    lines.append("  the two patterns must also line up as modelled: an align check in checks.json (max_offset)")
+    lines.append("  check it on every build: checks.json {\"type\": \"joint_fit\", \"a\": <clearance holes>, \"b\": "
+                 "<the other part's holes>, \"screw\": \"%s\", \"mount\": \"%s\"} — the rule at the scheme's position "
+                 "zones, and the two patterns lined up as modelled" % (r["size"], mount or "floating"))
     return "\n".join(lines)
 
 
@@ -1421,7 +1632,7 @@ def gdt_card(name=None):
              "  typical      %s (rule)" % TYPICAL[t]]
     if t == "position":
         lines.append("  basic dimensions (framed) locate the feature from the datums; bolted joints: lookup_standard "
-                     "joint='M5' gives the zone")
+                     "joint='M5' gives the zone, a joint_fit check verifies it")
     if t == "angularity":
         lines.append("  the angle to the datum is a basic (framed) dimension")
     example = {"plane": "Part.face(+Z)", "hole": "Part.holes(d=…)", "boss": "Part.bosses(d=…)"}.get(

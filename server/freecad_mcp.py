@@ -1989,6 +1989,16 @@ def t_analyze(args, request_id=None):
                             "FEA case '%s' of %s" % (args.get("case") or "default", os.path.basename(pdir)))
 
 
+def t_stackup(args, request_id=None):
+    """A 1D tolerance stack-up of tolerances.json (a saved stack, or direction + gap + links), after a rebuild."""
+    pdir = project_dir(args.get("project"))
+    wargs = {k: args.get(k) for k in ("stack", "direction", "gap", "links", "method", "target", "allocate", "auto",
+                                      "params", "save")}
+    wargs["project_dir"] = pdir
+    return maybe_background("stackup", args, "stackup", wargs, int(args.get("timeout", 300)), request_id,
+                            "stack-up %s of %s" % (args.get("stack") or "(unnamed)", os.path.basename(pdir)))
+
+
 def t_check_manufacturing(args, request_id=None):
     doc, pdir = doc_and_project(args)
     wargs = {"doc": doc, "project_dir": pdir, "objects": args.get("objects"), "process": args.get("process")}
@@ -2548,8 +2558,8 @@ TOOLS = [
                     "every time: a failed feature is invisible in renders because FreeCAD keeps the last good "
                     "shape. checks.json types: valid, bbox, bound/min_z…, mass, volume, distance, clearance, "
                     "interference, radial_gap, coaxial, align, pattern, parallel, perpendicular, coplanar, "
-                    "hole_count, hole_diameter, positions, face_count — guide('checks'). If the user edited the "
-                    "build file in the FreeCAD GUI, build refuses and lists the edits.",
+                    "hole_count, hole_diameter, positions, face_count, stackup, joint_fit — guide('checks'). If the "
+                    "user edited the build file in the FreeCAD GUI, build refuses and lists the edits.",
      "inputSchema": _obj({
          "project": _PROJECT,
          "params": {"type": "object", "description": "Parameter overrides, e.g. {\"thickness\": 6}."},
@@ -2856,6 +2866,23 @@ TOOLS = [
                                      "and solves it without touching params.json, the saved case or its result."},
                           "wait": {"type": "boolean"}, "return_image": {"type": "boolean"},
                           "timeout": {"type": "integer"}}, required=["project"])},
+    {"name": "stackup", "handler": t_stackup, "wants_request_id": True,
+     "description": "1D tolerance stack-up of a gap, after a rebuild: a stack of tolerances.json by name, or "
+                    "direction + gap (two faces) + links (scheme entries \"Part.id\" or inline {part, from, to, "
+                    "tol}). Reports each link's nominal, sign and tolerance source, whether the chain closes, worst "
+                    "case and RSS (monte_carlo on request) against target, and the shares; allocate adds the ISO 286 "
+                    "grade and the centring move; auto proposes the links from the contacts. save (default for a "
+                    "named stack) writes the stack; params is a what-if. guide('tolerancing').",
+     "inputSchema": _obj({"project": _PROJECT, "stack": {"type": "string", "description": "Stack name."},
+                          "direction": {"type": ["string", "array"], "description": "'+Z', '-X', '+X+Y' or [x,y,z]."},
+                          "gap": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 2},
+                          "links": {"type": "array", "items": {"type": ["string", "object"]}},
+                          "method": {"type": "string", "enum": ["worst_case", "rss", "monte_carlo"]},
+                          "target": {"type": "array", "items": {"type": ["number", "null"]}, "minItems": 2,
+                                     "maxItems": 2, "description": "The gap's [min, max] in mm."},
+                          "allocate": {"type": "boolean"}, "auto": {"type": "boolean"},
+                          "params": {"type": "object"}, "save": {"type": "boolean"},
+                          "wait": _WAIT, "timeout": {"type": "integer"}}, ["project"])},
     {"name": "check_manufacturing", "handler": t_check_manufacturing, "wants_request_id": True,
      "description": "Design-for-manufacture checks per part for its process (from project.json parts.<name>.process, "
                     "else the project process, or the process argument): print orientation and overhangs, walls, "
