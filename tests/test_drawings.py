@@ -303,6 +303,34 @@ def overlap(a, b):
     return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
 
 
+def nest_breaks(txt, view, typ, axis):
+    """drawing read lines → the pairs (inner, outer) of view's typ dimensions
+    (DistanceX: rows below, DistanceY: columns left) whose spans along the
+    model axis overlap but whose longer one sits nearer the outline — none
+    when smaller dimensions sit inside larger ones. Dimensions of one row whose
+    spans meet end to start are one chain."""
+    rows = {}
+    for line in txt.splitlines():
+        m = re.match(r"\s*dim\s+(\S+)\s+%s\s+.+?\s+at \((-?[\d.]+), (-?[\d.]+)\)\s+refs %s\..*?anchors (.*)$"
+                     % (typ, re.escape(view)), line)
+        if not m:
+            continue
+        pts = [dict((k, float(v)) for k, v in re.findall(r"(\w)=(-?[\d.]+)", a))
+               for a in re.findall(r"\(([^)]*)\)", m.group(4))]
+        if len(pts) == 2 and all(axis in p for p in pts):
+            level = float(m.group(3) if typ == "DistanceX" else m.group(2))
+            rows.setdefault(round(level, 2), []).append((m.group(1), sorted(p[axis] for p in pts)))
+    units = []                                   # (level, names, (lo, hi)): nearer the outline = higher level
+    for level, ds in rows.items():
+        for name, (lo, hi) in sorted(ds, key=lambda t: t[1][0]):
+            if units and units[-1][0] == level and abs(units[-1][2][1] - lo) < 1e-3:
+                units[-1] = (level, units[-1][1] + "+" + name, (units[-1][2][0], hi))
+            else:
+                units.append((level, name, (lo, hi)))
+    return [(a[1], b[1]) for a in units for b in units if a[2][0] < b[2][1] - 1e-6 and b[2][0] < a[2][1] - 1e-6
+            and a[2][1] - a[2][0] < b[2][1] - b[2][0] - 1e-6 and not a[0] > b[0]]
+
+
 def fc_source(fcstd, page_hint=None):
     """The FcSource JSON of the (first) page stored in an FCStd file, or {}."""
     import html
@@ -434,7 +462,8 @@ try:
                                                                    txt), txt)
     check("…Radius on a hole is a radius", re.search(r"Radius verified ✓ R2\.250", txt), txt)
     m = re.search(r"verified ✓ 60\.000, at \((-?[\d.]+), (-?[\d.]+)\) mm from the Top view centre, outside", txt)
-    check("…default placement below the outline (view half height 25 mm)", m and float(m.group(2)) < -25, txt)
+    check("…default placement outside the outline (view half height 25 mm): below it, or above when the rows "
+          "below have no room left", m and abs(float(m.group(2))) > 25, txt)
     check("…explicit x/y kept and explained", "at (0, 40) — your x/y: paper mm from the Top view centre" in txt, txt)
     check("…note at the generated notes size, x/y documented", re.search(r"note \S+ at .* text centre in page mm.*"
                                                                            r"text 3 mm", txt), txt)
@@ -471,8 +500,8 @@ try:
     fb, lb = vb.get("Front", ((0, 0), (0, 0, 0, 0)))[1], vb.get("Left", ((0, 0), (0, 0, 0, 0)))[1]
     check("read lists each view's outline box on the page (Front: 60 × 30 at 2:1)", set(vb) == {
         "Front", "Top", "Left", "Iso"} and abs(fb[2] - fb[0] - 120) < 0.05 and abs(fb[3] - fb[1] - 60) < 0.05, txt)
-    check("…the Left view's outline 6 mm right of the Front view's: no room for a dimension there",
-          abs(lb[0] - fb[2] - 6) < 0.5, vb)
+    check("…the views arranged apart: the Left view's outline at least 10 mm right of the Front view's",
+          lb[0] - fb[2] >= 10, vb)
     placed = {m[3]: (m[0], float(m[1]), float(m[2])) for m in re.findall(
         r"dimension (\S+) DistanceY \S+ ↔ \S+ verified ✓ 30\.000, at \((-?[\d.]+), (-?[\d.]+)\) mm from the (\w+) "
         r"view centre, outside the outline \(move it", txt)}
@@ -492,8 +521,9 @@ try:
                                  cy + float(dy) + 2.5))]
         check("…and clear of the %s view's other dimension texts" % vw, not near, (near, txt))
     if set(placed) == {"Front", "Left"} <= set(vb):
-        check("…the Front view's on its left, the next column out (the Left view is 6 mm right of it)",
-              vb["Front"][0][0] + placed["Front"][1] < vb["Front"][1][0] - 10, placed)
+        fx_ = vb["Front"][0][0] + placed["Front"][1]
+        check("…the Front view's beside it: in the gap before the Left view, or left of the Front view",
+              vb["Front"][1][2] < fx_ < vb["Left"][1][0] or fx_ < vb["Front"][1][0] - 10, placed)
         check("…the Left view's on its right, where there is room", vb["Left"][0][0] + placed["Left"][1]
               > vb["Left"][1][2], placed)
 
@@ -680,8 +710,10 @@ try:
     check("centred pilot: drawn", not err and "verified against the model" in txt, txt)
     err, txt, _ = c.tool("drawing", {"action": "read", "project": "centre", "return_image": False})
     ov = [d for d in dims_of(txt) if d[2].strip() == "42.3" and d[1] == "DistanceY"]
-    check("…the overall 42.3 text moved off the line the hole's position dimension runs along (y = 0)",
-          len(ov) == 1 and abs(float(ov[0][4])) > 3, txt)
+    hp = [d for d in dims_of(txt) if d[2].strip() == "21.15" and d[1] == "DistanceY"]
+    check("…the hole's position 21.15 sits inside the overall 42.3, so its extension line along y = 0 stops "
+          "short of the 42.3 text there", len(ov) == 1 and len(hp) == 1 and float(ov[0][3]) < float(hp[0][3])
+          and not nest_breaks(txt, "Top", "DistanceY", "y"), txt)
 
     print("notes that need room")
     many = ["note %d: keep this sheet with the parts and check the outline against the template before cutting" % i
@@ -732,6 +764,15 @@ try:
     check("taps: one callout per distinct spec — ↧6 and ↧12 taps, a THRU and a blind Ø6.6", not err
           and "2× M4×0.7-6H ↧6" in co and "2× M4×0.7-6H ↧12" in co and "⌀6.6 THRU" in co and "⌀6.6 ↧5" in co
           and "4× M4" not in co and "2× ⌀6.6" not in co, txt)
+    err, tt, _ = c.tool("drawing", {"action": "read", "project": "taps", "return_image": False})
+    at_ = {t.strip(): (float(x), float(y)) for _, typ, t, x, y, _ in dims_of(tt) if typ == "Diameter"}
+    xs_ = {t: p[0] for t, p in at_.items()}
+    check("…each callout above its holes' side of the view: the M4 taps (left half) left, the Ø6.6 holes right",
+          xs_.get("2× M4×0.7-6H ↧6", 1) < 0 and xs_.get("2× M4×0.7-6H ↧12", 1) < 0
+          and xs_.get("⌀6.6 THRU", -1) > 0 and xs_.get("⌀6.6 ↧5", -1) > 0, at_)
+    check("…in each stack the callout whose holes are nearer its side is lower, so the leaders do not cross",
+          len(at_) >= 4 and at_["2× M4×0.7-6H ↧6"][1] < at_["2× M4×0.7-6H ↧12"][1]
+          and at_["⌀6.6 ↧5"][1] < at_["⌀6.6 THRU"][1], at_)
 
     print("#15 · chamfers of different sizes are all stated")
     err, txt, _ = c.tool("drawing", {"project": "pin", "part": "Pin"})
@@ -747,6 +788,36 @@ try:
     vals = sorted(float(v) for _, t, v, _, _, _ in dims_of(rtxt) if t == "DistanceX" and re.match(r"^[\d.]+$", v))
     check("…the 6 hole positions 15 … 115 from the edge (not only the first 4)", all(
         x in vals for x in (15, 35, 55, 75, 95, 115)), vals)
+    check("…stacked shortest nearest the outline: 15 inside 35 inside … 115 inside the overall 130 (front view)",
+          not nest_breaks(rtxt, "Top", "DistanceX", "x"), (nest_breaks(rtxt, "Top", "DistanceX", "x"), rtxt))
+    err, etxt, _ = c.tool("drawing", {"action": "edit", "project": "rail", "doc": "drawings/Rail.FCStd", "ops": [
+        {"op": "add_dimension", "view": "Top", "a": "Rail.holes(d=5.5)[4]", "b": "Rail.holes(d=5.5)[5]",
+         "type": "DistanceX"}]})
+    err2, rt2, _ = c.tool("drawing", {"action": "read", "project": "rail", "doc": "drawings/Rail.r01.FCStd",
+                                      "return_image": False})
+    top_x = [(v.strip(), float(y)) for _, t, v, _, y, refs in dims_of(rt2) if t == "DistanceX" and refs.startswith("Top.")]
+    ys_ = dict((v, y) for v, y in top_x if v != "20")
+    y20 = [y for v, y in top_x if v == "20"]
+    check("edit: an added 20 between the last two holes shares the row of the 15 nearest the outline — nothing "
+          "there overlaps it, the 95 and 115 it overlaps stay outside it, nothing moves", not err and not err2
+          and "verified ✓ 20.000" in etxt and "moved out a row" not in etxt and len(y20) == 1
+          and abs(y20[0] - ys_.get("15", 1e9)) < 0.01 and not nest_breaks(rt2, "Top", "DistanceX", "x"),
+          (top_x, etxt))
+    res = srv.run_gui_worker("create", {
+        "doc": os.path.join(tmp, "rail", "build", "rail.FCStd"), "project": json.load(open(os.path.join(
+            tmp, "rail", "project.json"))), "rev": "r0001", "out_dir": os.path.join(tmp, "rail_nest"),
+        "save_dir": os.path.join(tmp, "rail_nest"), "sheets": [{"part": "Rail", "paper": "A3", "scale": "1:1", "ops": [
+            {"op": "add_dimension", "view": "Top", "a": "Rail.holes(d=5.5)[0]", "b": "Rail.holes(d=5.5)[1]",
+             "type": "DistanceX"}]}]}, timeout=600)
+    sh = (res.get("sheets") or [{}])[0]
+    err, rt3, _ = c.tool("drawing", {"action": "read", "doc": sh.get("document", "?"), "return_image": False})
+    top3 = dict((v.strip(), float(y)) for _, t, v, _, y, refs in dims_of(rt3) if t == "DistanceX"
+                and refs.startswith("Top."))
+    check("create with an add_dimension op (A3, room below): the 20 between the first two holes gets a row of its "
+          "own between the 15 and the 35, which move out", res.get("ok") and any(
+              "verified ✓ 20.000" in x and "which moved out a row" in x for x in sh.get("ops_done") or [])
+          and top3.get("15", 0) > top3.get("20", 0) > top3.get("35", 0) and not nest_breaks(rt3, "Top", "DistanceX", "x"),
+          (res.get("error"), sh.get("ops_done"), sh.get("ops_failed"), top3))
     res = srv.run_gui_worker("create", {
         "doc": os.path.join(tmp, "rail", "build", "rail.FCStd"), "project": json.load(open(os.path.join(
             tmp, "rail", "project.json"))), "rev": "r0001", "out_dir": os.path.join(tmp, "rail_pitch"),
@@ -846,10 +917,10 @@ try:
     zy = re.search(r"dimension (\S+) DistanceY Housing\.face\(-Z\) ↔ Housing\.face\(\+Z\) verified ✓ 30\.000, at "
                    r"\((-?[\d.]+), ", txt)
     za = anchors_of(txt, zy.group(1)) if zy else []
-    check("…placed left of the Front view (the Left view leaves no room on its right) and anchored where the faces "
-          "end nearest it: the outline's left corners", zy and float(zy.group(2)) < 0
-          and sorted(p.get("x", 1e9) for p in za) == [-30, -30] and sorted(p.get("z", 1e9) for p in za) == [-30, 0],
-          (za, txt))
+    side_ = 30 if zy and float(zy.group(2)) > 0 else -30
+    check("…placed beside the Front view where there is room and anchored where the faces end nearest it: the "
+          "outline's corners on that side", zy and sorted(p.get("x", 1e9) for p in za) == [side_, side_]
+          and sorted(p.get("z", 1e9) for p in za) == [-30, 0], (za, txt))
     check("…type Distance: aligned along their normal, 30", re.search(
         r"Distance Housing\.face\(-Z\) ↔ Housing\.face\(\+Z\) verified ✓ 30\.000", txt), txt)
     check("…pocket floor ↔ top face: DistanceY 8", re.search(
@@ -886,6 +957,12 @@ try:
           and has_dim(rt, "20", y=[-10, 10]), rt)
     check("…located from the same datum edges as the holes (left 30, bottom 20)", has_dim(rt, "30", x=[-50, -20])
           and has_dim(rt, "20", y=[-30, -10]), rt)
+    check("…smaller dimensions inside larger ones: rows below the Top view and columns left of it in order "
+          "(the pocket's location and size one chain)", not nest_breaks(rt, "Top", "DistanceX", "x")
+          and not nest_breaks(rt, "Top", "DistanceY", "y"),
+          (nest_breaks(rt, "Top", "DistanceX", "x"), nest_breaks(rt, "Top", "DistanceY", "y"), rt))
+    check("…the iso view drawn: arranged into room the other views leave (none in the column right of them)",
+          re.search(r"views\s+front, top, left, iso", txt) and "iso view left out" not in txt, txt)
     check("…'4× R3' is a radius dimension on a corner arc (TechDraw measures R3)",
           re.search(r"dim\s+\S+\s+Radius\s+4× R3\b", rt), rt)
     psheet = os.path.join(tmp, "pockets", "drawings", "AdapterPlate.FCStd")
