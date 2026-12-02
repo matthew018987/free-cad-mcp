@@ -19,6 +19,13 @@ don't match are removed and reported.
   legs or ribs are left to you.
 - **Callouts**: hole and thread callouts from the Hole features, fits with
   their ISO 286 limits (upper deviation first).
+- **Layout**: each view's dimensions are stacked shortest nearest the outline
+  (a chain stays on one line), so no extension line crosses a dimension line
+  it need not; callouts sit above the side of the view their holes are on,
+  ordered so their leaders don't cross. The views are then spaced and placed
+  from their real extents, whitespace spread evenly, and the iso goes in the
+  largest space left. A horizontal `add_dimension` without x/y nests the same
+  way below its view (longer ones move out a row; the result says which).
 - **Turned parts**: one Ø per step on that step, fit and thread callouts
   (`M8×1.25-6g`) with thread lengths; with a bore or internal groove the side
   view becomes **SECTION A-A** through the axis (`section="auto"`, the

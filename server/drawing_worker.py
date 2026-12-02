@@ -704,7 +704,7 @@ def plan_content(shape, style, axis, apt, views, holes, specs, dims_auto, steps=
     vertical dimensions left (their text widths, ny_w), hole and pocket
     callouts above, and for a turned side view its Ø texts — so the layout
     reserves room for exactly that."""
-    c = {n: {"nx": 0, "ny_w": [], "callouts": [], "steps": None} for n, _, _ in views}
+    c = {n: {"nx": 0, "ny_w": [], "callouts": [], "callouts_left": [], "steps": None} for n, _, _ in views}
     if not dims_auto or not views:
         return c
     names = [n for n, _, _ in views]
@@ -741,7 +741,10 @@ def plan_content(shape, style, axis, apt, views, holes, specs, dims_auto, steps=
         if axn not in by_axis:
             continue
         n, d, xd = by_axis[axn]
-        c[n]["callouts"].append(callout_text(hs, specs)[0])
+        _, xd2, _ = _axes(d, xd)
+        mid = (_extreme(shape, xd2) - _extreme(shape, xd2 * -1)) / 2       # the view's centre along its x
+        left = style != "turned" and sum(h["from"].dot(xd2) for h in hs) / len(hs) < mid - 1e-6
+        c[n]["callouts_left" if left else "callouts"].append(callout_text(hs, specs)[0])   # as hole_dims does
         if style == "turned" and _coaxial(hs[0], axis, apt):
             continue
         _, xd, yd = _axes(d, xd)
@@ -895,12 +898,15 @@ def margins(cv, s, sizes=None):
         below += 4 + text_h(CAPTION_SIZE)
     pad = cv.get("pad", 0.0)              # labels round the view (a flat pattern's bend numbers)
     left, below = left + pad, below + pad
-    nc = len(cv["callouts"])
+    lc = cv.get("callouts_left") or []    # callouts of holes in the view's left half: above left of it
+    if lc:
+        left = max(left, 14 + max(text_w(t) for t in lc) / 2 + 3 + pad)
+    nc = max(len(cv["callouts"]), len(lc))
     above = ((6 + 8 * (nc - 1) + 5) if nc else 0.0) + pad
     if cv.get("cutline"):                 # the cutting line's ends and letters; callouts start above them
         above = above + CUTLINE_ROOM if nc else CUTLINE_ROOM
         below = max(below, CUTLINE_ROOM)
-    right = ((14 + max(text_w(t) for t in cv["callouts"]) / 2 + 3) if nc else 0.0) + pad
+    right = ((14 + max(text_w(t) for t in cv["callouts"]) / 2 + 3) if cv["callouts"] else 0.0) + pad
     if cv.get("cutline") and nc:          # … and further right, their leaders clear of the letters
         right += CUTLINE_ROOM
     if cv.get("steps"):
@@ -943,6 +949,10 @@ def plan(shape, style, axis, spec, apt=None, holes=(), specs=(), note_lines=(), 
     above the title block or in the column right of the views (whichever
     fits), and the isometric view into the space left at the top right. The
     scale is the largest standard one at which all of that fits the paper.
+    These are first places: once the dimensions are made, place_views spaces
+    and places the views from their real extents (the notes stay), and the
+    iso — "provisional" here when the top right has no room for it — goes
+    where room is left, or off the sheet with its remark.
     "remarks" says why a bigger paper or smaller scale was needed for the
     notes, and which requested views were left out. A turned part with
     section=True is drawn as SECTION A-A through the axis in place of its side
@@ -1165,7 +1175,10 @@ def plan(shape, style, axis, spec, apt=None, holes=(), specs=(), note_lines=(), 
     out = {"paper": choice["paper"], "W": W, "H": H, "scale": s, "views": [], "style": style,
            "notes": choice["notes"], "remarks": remarks, "pockets": pockets, "note_lines": note_lines,
            "pocket_warnings": pocket_warnings}
-    for n, d, xd in views + ([fv] if use_flat else []):
+    group = views + ([fv] if use_flat else [])
+    out["order"] = [n for n, _, _ in group]                 # the projection group, for arrange_views
+    out["slots"] = {n: slots[n] for n in out["order"][1:]}
+    for n, d, xd in group:
         out["views"].append({"name": n, "dir": d, "xdir": xd, "x": choice["pos"][n][0], "y": choice["pos"][n][1],
                              "w": sizes[n][0] * s, "h": sizes[n][1] * s})
     x0, y0, free_w, free_h = free_column(choice)
@@ -1176,7 +1189,7 @@ def plan(shape, style, axis, spec, apt=None, holes=(), specs=(), note_lines=(), 
         out["views"].append({"name": "flat", "dir": fv[1], "xdir": fv[2], "scale": sf,
                              "x": x0 + (free_w - fw * sf - L_ - R_) / 2 + L_ + fw * sf / 2,
                              "y": y0 + B_ + 7 + fh * sf / 2, "w": fw * sf, "h": fh * sf,
-                             "label": "SCALE %s" % scale_text(sf) if sf != s else None})
+                             "label": "SCALE %s" % scale_text(sf) if sf != s else None, "float": True})
         y0 += B_ + 7 + fh * sf + T_
         free_h = H - 14.0 - y0
     elif fv is not None and not use_flat:
@@ -1191,17 +1204,349 @@ def plan(shape, style, axis, spec, apt=None, holes=(), specs=(), note_lines=(), 
         si = iso_scale(free_h)
         if 0 < si < s:                              # room for its scale label underneath
             si = iso_scale(free_h - 7.0)
+        smaller = next((c for c in SCALES if c < s), None)
+        fixes = (["paper='%s'" % NEXT_PAPER[choice["paper"]]] if choice["paper"] in NEXT_PAPER else []) + \
+            (["scale='%s'" % scale_text(smaller)] if smaller else [])
+        left_out = "iso view left out: no room on %s at %s — pass %s (or iso=false to stop asking)" % (
+            choice["paper"], scale_text(s), " or ".join(fixes) or "fewer notes")
+        iso_vp = {"name": "iso", "dir": Vector(1, -1, 1), "xdir": None, "float": True, "ext": (iw, ih),
+                  "left_out": left_out}
         if free_w > 35 and free_h > 30 and si > 0 and max(iw, ih) * si >= 20:
-            out["views"].append({"name": "iso", "dir": Vector(1, -1, 1), "xdir": None, "scale": si,
-                                 "x": x0 + free_w / 2, "y": H - 14.0 - 2 - ih * si / 2,
-                                 "w": iw * si, "h": ih * si, "label": "SCALE %s" % scale_text(si) if si != s else None})
+            iso_vp.update(scale=si, x=x0 + free_w / 2, y=H - 14.0 - 2 - ih * si / 2, w=iw * si, h=ih * si,
+                          label="SCALE %s" % scale_text(si) if si != s else None)
         else:
-            smaller = next((c for c in SCALES if c < s), None)
-            fixes = (["paper='%s'" % NEXT_PAPER[choice["paper"]]] if choice["paper"] in NEXT_PAPER else []) + \
-                (["scale='%s'" % scale_text(smaller)] if smaller else [])
-            remarks.append("iso view left out: no room on %s at %s — pass %s (or iso=false to stop asking)" % (
-                choice["paper"], scale_text(s), " or ".join(fixes) or "fewer notes"))
+            # no room in the free column: drawn anyway, then placed (or left out) by arrange_views once the
+            # other views' real extents are known — they often leave room elsewhere on the sheet
+            sp = max([c for c in SCALES if c <= s and max(iw, ih) * c <= 0.3 * H] or [SCALES[-1]])
+            iso_vp.update(scale=sp, x=W / 2, y=H / 2, w=iw * sp, h=ih * sp, provisional=True,
+                          label="SCALE %s" % scale_text(sp) if sp != s else None)
+        out["views"].append(iso_vp)
     return out
+
+
+# ------------------------------------------------------- final arrangement
+
+VIEW_GAPS = (24.0, 18.0, 14.0, 11.0, 8.0, 6.0, 4.0)   # paper mm between two views' boxes (each way), tried
+GOOD_GAP = 12.0         # paper mm between views that matters most; wider still counts, less
+FLOAT_GAP = 10.0        # paper mm between a free view (iso, flat pattern at its own scale) and anything else
+FLOAT_EDGE = 6.0        # paper mm further in from the drawing area a free view keeps, where it fits so
+ANCHORS = (0.0, 0.125, 0.25, 0.375, 0.5)   # where the views go in the width / height left free (0: left / top)
+ISO_LABEL = 7.0         # paper mm under a view for its own "SCALE …" label
+
+
+def _grow(b, g):
+    return (b[0] - g, b[1] - g, b[2] + g, b[3] + g)
+
+
+def _union_box(boxes):
+    return (min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes), max(b[3] for b in boxes))
+
+
+def drawn_box(v):
+    """The box of what a view draws — its edges, cosmetic ones included —
+    in paper mm about the view's centre, or None while it draws nothing.
+    (An iso view's in-plane axes are TechDraw's own, so its size is measured,
+    not projected.)"""
+    xs, ys = [], []
+    for _, e in view_edges(v):
+        try:
+            pts = e.discretize(16)
+        except Exception:  # noqa: BLE001
+            pts = [q.Point for q in e.Vertexes]
+        xs += [p.x for p in pts]
+        ys += [p.y for p in pts]
+    if not xs:
+        return None
+    sc = v.Scale
+    return (min(xs) * sc, min(ys) * sc, max(xs) * sc, max(ys) * sc)
+
+
+def view_extent(page, v, vp, section=False):
+    """A view's box about its centre (paper mm) as drawn: its outline, its
+    dimensions and callouts (texts, dimension and extension lines), and the
+    room for what goes round it later — a caption under a section or flat
+    pattern, a cutting line's ends and letters, a SCALE label."""
+    w, h = vp["w"], vp["h"]
+    b = list(drawn_box(v) or (-w / 2, -h / 2, w / 2, h / 2))
+    vx, vy = _page_xy(v)
+
+    def add(r):
+        b[0], b[2] = min(b[0], r[0] - vx, r[2] - vx), max(b[2], r[0] - vx, r[2] - vx)
+        b[1], b[3] = min(b[1], r[1] - vy, r[3] - vy), max(b[3], r[1] - vy, r[3] - vy)
+    dims = page_dims(page, v)
+    for d in dims:
+        try:
+            tb, segs = _dim_parts(d)
+        except Exception:  # noqa: BLE001 — a dimension that cannot be read: its text only
+            continue
+        for r in [tb] + list(segs):
+            add(r)
+    if vp["name"] == "flat":                 # the bend numbers past the bend lines' ends (page annotations)
+        for a in page.Views:
+            if a.TypeId == "TechDraw::DrawViewAnnotation" and a.Name.startswith(page.Name + "_Bend"):
+                x, y = _page_xy(a)
+                tw = text_w(list(a.Text)[0], NOTE_SIZE) / 2
+                add((x - tw, y - text_h(NOTE_SIZE) / 2, x + tw, y + text_h(NOTE_SIZE) / 2))
+    if vp["name"] in ("section", "flat"):     # its caption, under the dimensions below it
+        cap = SECTION_CAPTION if vp["name"] == "section" else FLAT_CAPTION + (
+            "  " + vp["label"] if vp.get("label") else "")
+        low = min([d.Y.Value for d in dims if d.Y.Value < -h / 2] + [-h / 2 + DIM_FONT])
+        cw = em_width(cap, CAPTION_SIZE * EM) / 2 + 2
+        add((vx - cw, vy + low - DIM_FONT - 4 - text_h(CAPTION_SIZE), vx + cw, vy))
+    elif vp.get("label"):
+        b[1] = min(b[1], -h / 2 - ISO_LABEL)
+    if section and vp["name"] == "end":       # the cutting line A–A sticks out above and below it
+        b[1], b[3] = min(b[1], -h / 2 - CUTLINE_ROOM), max(b[3], h / 2 + CUTLINE_ROOM)
+    return tuple(b)
+
+
+def group_layout(order, slots, boxes, gx, gy):
+    """Centres (the first view at 0, 0) and boxes of the projection group
+    packed first-angle as plan() packs it — each view in its slot next to
+    the views already placed — with gx mm between the views' boxes side by
+    side and gy mm between those above one another."""
+    pos, placed = {}, {}
+    for i, n in enumerate(order):
+        l, b, r, t = boxes[n]
+        cx = cy = 0.0
+        if i:
+            sl = slots.get(n, "right")
+            if isinstance(sl, (tuple, list)):        # ("right_of", view): in that view's row, right of all there
+                cy = pos.get(sl[1], (0.0, 0.0))[1]
+                hit = [B for B in placed.values() if B[1] < cy + t and cy + b < B[3]] or list(placed.values())
+                cx = max(B[2] for B in hit) + gx - l
+            elif sl in ("right", "left"):
+                hit = [B for B in placed.values() if B[1] < t and b < B[3]] or list(placed.values())
+                cx = max(B[2] for B in hit) + gx - l if sl == "right" else min(B[0] for B in hit) - gx - r
+            else:
+                hit = [B for B in placed.values() if B[0] < r and l < B[2]] or list(placed.values())
+                cy = min(B[1] for B in hit) - gy - t if sl == "below" else max(B[3] for B in hit) + gy - b
+        pos[n] = (cx, cy)
+        placed[n] = (cx + l, cy + b, cx + r, cy + t)
+    return pos, placed
+
+
+def _free_rects(area, obst, least=5.0):
+    """Empty rectangles of area (x0, y0, x1, y1) that no box of obst overlaps,
+    every maximal one among them (and more)."""
+    x0a, y0a, x1a, y1a = area
+    obst = [o for o in obst if o[0] < x1a and x0a < o[2] and o[1] < y1a and y0a < o[3]]
+    xs = sorted(set([x0a, x1a] + [min(max(c, x0a), x1a) for o in obst for c in (o[0], o[2])]))
+    out = []
+    for i, xa in enumerate(xs):
+        for xb in xs[i + 1:]:
+            if xb - xa < least:
+                continue
+            y = y0a
+            for lo, hi in sorted((max(o[1], y0a), min(o[3], y1a)) for o in obst if o[0] < xb and xa < o[2]) + \
+                    [(y1a, y1a)]:
+                if lo - y >= least:
+                    out.append((xa, y, xb, lo))
+                y = max(y, hi)
+    return out
+
+
+def arrange_views(lay, boxes):
+    """Final places for the views from their real extents (boxes: each view's
+    box about its centre, view_extent), once their dimensions are made: the
+    projection group packed first-angle with gaps of VIEW_GAPS between the
+    views' boxes (side by side and above one another, each its own), then the
+    free views in the free spaces left, FLOAT_EDGE in from the drawing area
+    where they fit so — a flat pattern at its own scale at the bottom of a
+    space to the right, then the iso at the largest standard scale up to the
+    sheet's at the top of one to the right, as plan() would put them. Every
+    pair of gaps and place of the group is scored, most first: gaps of
+    GOOD_GAP, the views 8 mm in from the drawing area, the iso drawn and big
+    enough (about a third of the sheet's height), wider gaps, the largest empty
+    rectangle left as small as can be (whitespace spread evenly), and the group
+    towards the top left. The title block and the page's notes stay put
+    (lay["fixed"], from place_views; else plan()'s notes block). lay["views"]'s
+    iso entry carries "unit_box": its drawn box at scale 1.
+    Returns {"pos": {name: (x, y)}, "iso": its scale (None: no room)}, or None
+    when no layout fits (the plan's places stay)."""
+    W, H, s = lay["W"], lay["H"], lay["scale"]
+    area = (24.0, 14.0, W - 14.0, H - 14.0)
+    awh = (area[2] - area[0]) * (area[3] - area[1])
+    fixed = [_grow((W - 10.0 - TITLE_W, 10.0, W - 10.0, 10.0 + TITLE_H), 4.0)]
+    if lay.get("fixed") is not None:                 # the page's notes as they are (place_views)
+        fixed += [_grow(b, 3.0) for b in lay["fixed"]]
+    elif lay.get("notes"):
+        fixed.append(_grow(lay["notes"]["rect"], 3.0))
+    vps = {vp["name"]: vp for vp in lay["views"]}
+    order = [n for n in lay.get("order") or [] if n in boxes]
+    if not order:
+        return None
+    flat = "flat" if vps.get("flat", {}).get("float") and "flat" in boxes else None
+    iso = vps.get("iso") if vps.get("iso", {}).get("float") and vps["iso"].get("unit_box") else None
+    ub = iso["unit_box"] if iso else (0.0, 0.0, 0.0, 0.0)
+    iw, ih = ub[2] - ub[0], ub[3] - ub[1]
+    target = 0.3 * min(area[2] - area[0], area[3] - area[1])
+
+    inner = _grow(area, -FLOAT_EDGE)
+
+    def floats(obst):
+        """(positions, iso scale, boxes) of the free views — kept FLOAT_EDGE in from the drawing area when
+        they fit so; None when the flat pattern does not fit."""
+        pos, fb = {}, []
+        if flat:
+            l, b, r, t = boxes[flat]
+            fits = [q for q in _free_rects(inner, obst) if q[2] - q[0] >= r - l and q[3] - q[1] >= t - b] or \
+                [q for q in _free_rects(area, obst) if q[2] - q[0] >= r - l and q[3] - q[1] >= t - b]
+            if not fits:
+                return None
+            q = max(fits, key=lambda q: (q[0] + q[2]) - 0.5 * (q[1] + q[3]))       # right, then low
+            x, y = (q[0] + q[2]) / 2 - (l + r) / 2, q[1] - b                           # at the bottom of it
+            pos[flat] = (x, y)
+            fb.append((x + l, y + b, x + r, y + t))
+            obst = obst + [_grow(fb[-1], FLOAT_GAP)]
+        si = None
+        if iso is not None:
+            for a in (inner, area):
+                cands = []
+                for q in _free_rects(a, obst):
+                    qw, qh = q[2] - q[0], q[3] - q[1]
+                    c = max([c for c in SCALES if c <= s and iw * c <= qw and
+                             ih * c + (ISO_LABEL if c != s else 0) <= qh] or [0])
+                    if c and max(iw, ih) * c >= 20:
+                        cands.append((c, (q[0] + q[2]) + (q[1] + q[3]), q))         # biggest, then right and high
+                if cands:
+                    break
+            if cands:
+                si, _, q = max(cands, key=lambda t_: t_[:2])
+                lab = ISO_LABEL if si != s else 0.0
+                x = (q[0] + q[2]) / 2 - (ub[0] + ub[2]) / 2 * si
+                y = q[3] - ub[3] * si                                                  # at the top of it
+                pos["iso"] = (x, y)
+                fb.append((x + ub[0] * si, y + ub[1] * si - lab, x + ub[2] * si, y + ub[3] * si))
+        return pos, si, fb
+
+    def gap_score(g):
+        return 30.0 * min(g, GOOD_GAP) + 1.5 * max(0.0, min(g, 24.0) - GOOD_GAP)
+
+    layouts = {}
+
+    def evaluate(gx, gy, fx, fy):
+        if (gx, gy) not in layouts:
+            layouts[(gx, gy)] = group_layout(order, lay.get("slots") or {}, boxes, gx, gy)
+        rel, gb = layouts[(gx, gy)]
+        bb = _union_box(list(gb.values()))
+        free_w, free_h = area[2] - area[0] - (bb[2] - bb[0]), area[3] - area[1] - (bb[3] - bb[1])
+        if free_w < 0 or free_h < 0:
+            return None
+        dx, dy = area[0] + fx * free_w - bb[0], area[3] - fy * free_h - bb[3]
+        placed = [_shift(b, dx, dy) for b in gb.values()]
+        if any(_overlap(b, f) for b in placed for f in fixed):
+            return None
+        fl = floats(fixed + [_grow(b, FLOAT_GAP) for b in placed])
+        if fl is None:
+            return None
+        fpos, si, fb = fl
+        empty = max([(q[2] - q[0]) * (q[3] - q[1]) for q in _free_rects(area, fixed + placed + fb)] or [0.0])
+        margin = min(min(b[0] - area[0], b[1] - area[1], area[2] - b[2], area[3] - b[3]) for b in placed)
+        score = gap_score(gx) + gap_score(gy) + 30.0 * min(max(margin, 0.0), 8.0) - 150.0 * empty / awh \
+            - 30.0 * (fx + fy)
+        if iso is not None and si:
+            score += 300.0 + 100.0 * min(1.0, max(iw, ih) * si / target)
+        pos = {n: (p[0] + dx, p[1] + dy) for n, p in rel.items()}
+        pos.update(fpos)
+        return score, (gx, gy, fx, fy), {"pos": pos, "iso": si}
+
+    best = None
+    for gx in VIEW_GAPS:
+        for gy in VIEW_GAPS:
+            for fx in ANCHORS:
+                for fy in ANCHORS:
+                    r = evaluate(gx, gy, fx, fy)
+                    if r and (best is None or r[0] > best[0]):
+                        best = r
+    if best is None:
+        return None
+    for step in (0.125, 0.0625):                 # a finer look round the best place
+        gx, gy, fx0, fy0 = best[1]
+        for fx in (fx0 - step, fx0, fx0 + step):
+            for fy in (fy0 - step, fy0, fy0 + step):
+                if 0 <= fx <= 1 and 0 <= fy <= 1:
+                    r = evaluate(gx, gy, fx, fy)
+                    if r and r[0] > best[0]:
+                        best = r
+    return best[2]
+
+
+VIEW_NOTES = {"_SectionCaption": "section", "_FlatCaption": "flat"}    # page annotations that go with a view
+
+
+def place_views(doc, page, views, lay, section=False, keep=False):
+    """Move the views to arrange_views' places — their dimensions and callouts
+    move with them, their captions and a flat pattern's bend numbers (page
+    annotations) are moved along — and give the iso the scale found for it,
+    or take it off the sheet with the plan's remark when no place is left for
+    it. Every other annotation on the page (the NOTES block as it is now, notes
+    added by ops) stays put and is kept clear of. keep: an op moved a view —
+    nothing moves (a provisional iso still goes). views and lay["views"]
+    (positions, iso scale and label) are updated in place."""
+    lay["fixed"] = []
+    for a in page.Views:
+        if a.TypeId != "TechDraw::DrawViewAnnotation" or a.Name.startswith(page.Name + "_Bend") or any(
+                a.Name == page.Name + k for k in VIEW_NOTES):
+            continue
+        try:
+            w, h = note_box(list(a.Text), a.TextSize.Value)
+            x, y = _page_xy(a)
+        except Exception:  # noqa: BLE001
+            continue
+        lay["fixed"].append((x - w / 2, y - h / 2, x + w / 2, y + h / 2))
+    boxes, measured = {}, not keep
+    for v, vp in zip(views, lay["views"]):
+        if v is None:
+            continue
+        if vp["name"] == "iso":                # its size measured as drawn, at scale 1 (else as planned)
+            db = drawn_box(v) or (-vp["w"] / 2, -vp["h"] / 2, vp["w"] / 2, vp["h"] / 2)
+            vp["unit_box"] = tuple(c / v.Scale for c in db)
+            continue
+        try:
+            boxes[vp["name"]] = view_extent(page, v, vp, section)
+        except Exception:  # noqa: BLE001 — a view that cannot be measured: the plan's places stay
+            measured = False
+    try:
+        arr = arrange_views(lay, boxes) if boxes and measured else None
+    except Exception:  # noqa: BLE001 — the plan's places stay
+        arr = None
+    pos = (arr or {}).get("pos") or {}
+    for v, vp in zip(views, lay["views"]):
+        p = pos.get(vp["name"])
+        if v is None or p is None:
+            continue
+        dx, dy = p[0] - vp["x"], p[1] - vp["y"]
+        v.X, v.Y = p
+        vp["x"], vp["y"] = p
+        for a in page.Views:                  # its caption and bend numbers go with it
+            if a.TypeId == "TechDraw::DrawViewAnnotation" and (
+                    VIEW_NOTES.get(a.Name[len(page.Name):]) == vp["name"]
+                    or (vp["name"] == "flat" and a.Name.startswith(page.Name + "_Bend"))):
+                x, y = _page_xy(a)
+                a.X, a.Y = x + dx, y + dy
+    k = next((i for i, vp in enumerate(lay["views"]) if vp["name"] == "iso"), None)
+    if k is None:
+        doc.recompute()
+        return
+    vp, v = lay["views"][k], views[k]
+    si = arr.get("iso") if arr else (None if vp.get("provisional") else vp.get("scale"))
+    if not si or v is None:
+        if v is not None:
+            doc.removeObject(v.Name)
+        del views[k]
+        del lay["views"][k]
+        lay["remarks"].append(vp["left_out"])
+    elif abs(si - vp["scale"]) > 1e-12:
+        ub = vp.get("unit_box") or (-vp["w"] / 2 / vp["scale"], -vp["h"] / 2 / vp["scale"],
+                                    vp["w"] / 2 / vp["scale"], vp["h"] / 2 / vp["scale"])
+        v.Scale = si
+        vp.update(scale=si, w=(ub[2] - ub[0]) * si, h=(ub[3] - ub[1]) * si,
+                  label="SCALE %s" % scale_text(si) if si != lay["scale"] else None)
+        doc.recompute()
+        wait_views([v])
+    vp.pop("provisional", None)
+    doc.recompute()
 
 
 # ---------------------------------------------------------------- page
@@ -1625,6 +1970,7 @@ def overall_dims(doc, page, view, w_exp, h_exp, which, k, shape=None, part=None)
         d = add_dim(doc, page, view, "Diameter", refs3d=[(part, "Edge%d" % (i + 1))], fmt_spec="⌀%.2w")
         d.X, d.Y = y_column(k, sc, "⌀" + _w(2 * r)), ((ymin + ymax) / 2 + 0.3 * (ymax - ymin)) * sc
         k["y"] += 1
+        k["y_reserve"] = text_w("⌀" + _w(2 * r))     # its column stays the first: stack_dims starts outside it
         dims.append((d, 2 * r, "overall Ø"))
         return dims
     for axis_ in ("x", "y"):
@@ -1822,6 +2168,33 @@ def _circle_edge(shape, h, outer=True, keep=None):
     return idx
 
 
+def stack_callout(kk, d, u, left=False):
+    """Queue a callout — a leader text above the view: above right of it, or
+    above left — for callout_rows, which gives it its row once every callout
+    of the view is known. u: where along the view's x its leader ends (model
+    units from the view centre)."""
+    d.X = -kk["w"] / 2 - 14 if left else kk["w"] / 2 + 14 + kk.get("callout_dx", 0)     # paper mm
+    kk.setdefault("pending", []).append((left, u, d))
+
+
+def callout_rows(kk):
+    """Rows of a view's queued callouts, from the bottom up (8 mm apart, from
+    the row kk["callouts"] / kk["callouts_left"] the view starts at): in each
+    stack the one whose leader ends nearest the stack's side lowest, so the
+    leaders — from the texts' inner ends down to their features — do not
+    cross."""
+    for left in (False, True):
+        key = "callouts_left" if left else "callouts"
+        for _, _, d in sorted((t for t in kk.get("pending") or [] if t[0] == left),
+                              key=lambda t: t[1] if left else -t[1]):
+            try:
+                d.Y = kk["h"] / 2 + 6 + 8 * kk.get(key, 0)
+            except Exception:  # noqa: BLE001 — removed since
+                continue
+            kk[key] = kk.get(key, 0) + 1
+    kk["pending"] = []
+
+
 def hole_dims(doc, page, part, shape, views_by_axis, k_by_view, out_dims, warnings, holes=None, specs=None,
               vmaps=None):
     """Callout + position dimensions for each group of identical holes, in the
@@ -1847,9 +2220,12 @@ def hole_dims(doc, page, part, shape, views_by_axis, k_by_view, out_dims, warnin
         if view.Name not in vmaps:
             vmaps[view.Name] = kk.get("vmap") or view_map(view, shape)
         vmap = vmaps[view.Name]
-        # the callout sits above right of the view: attach it to the hole nearest
-        # there, on its outermost circle when it has a counterbore/countersink
-        h0 = max(hs, key=lambda h: sum(vmap(h["at"])))
+        # the callout sits above the view on the side of its holes (above right, or above left when they
+        # are in the view's left half — not on a turned part, whose Ø texts are above it): attach it to the
+        # hole nearest there, on its outermost circle when it has a counterbore/countersink
+        left = kk.get("axis") is None and not kk.get("callout_dx") and \
+            sum(vmap(h["at"])[0] for h in hs) / len(hs) < -1e-6
+        h0 = max(hs, key=lambda h: vmap(h["at"])[1] + (-1 if left else 1) * vmap(h["at"])[0])
         cut = len(diams) > 1 or bool(spec and ("⌴" in spec["text"] or "⌵" in spec["text"]))
         edge_idx = _circle_edge(shape, h0, outer=cut, keep=section_keep(view))
         coax = _coaxial(h0, kk.get("axis"), kk.get("axis_pt"))     # a lathe bore: Ø only
@@ -1862,8 +2238,7 @@ def hole_dims(doc, page, part, shape, views_by_axis, k_by_view, out_dims, warnin
                                 "add_hole_callout op" % (txt, an._pt(h0["at"])))
         else:
             d = add_dim(doc, page, view, "Diameter", refs3d=[(part, "Edge%d" % (edge_idx + 1))], text=txt)
-            d.X, d.Y = kk["w"] / 2 + 14 + kk.get("callout_dx", 0), kk["h"] / 2 + 6 + 8 * kk["callouts"]      # paper mm
-            kk["callouts"] += 1
+            stack_callout(kk, d, vmap(h0["at"])[0], left)
         if d is not None:
             callouts.append((txt, view.Label, bool(spec and spec["threaded"])))
         if not coax:
@@ -1911,8 +2286,7 @@ def pcd_dim(doc, page, view, kk, shape, holes, out_dims, callouts):
     if idx is None:
         return None
     d = add_dim(doc, page, view, "Diameter", ["Edge%d" % idx], fmt_spec="⌀%.2w PCD")
-    d.X, d.Y = kk["w"] / 2 + 14 + kk.get("callout_dx", 0), kk["h"] / 2 + 6 + 8 * kk["callouts"]
-    kk["callouts"] += 1
+    stack_callout(kk, d, kk["vmap"](c)[0] + 0.7 * r)
     out_dims.append((d, 2 * r, "hole circle Ø (%d holes)" % n))
     callouts.append(("⌀%s PCD" % _w(2 * r), view.Label, False))
     return d
@@ -2024,8 +2398,7 @@ def cosmetic_circle_callout(doc, page, view, h, dia, txt, kk, vmap):
                 if abs((_raw(d) or 0) - dia) < 1e-3:
                     d.Arbitrary = True
                     d.FormatSpec = txt
-                    d.X, d.Y = kk["w"] / 2 + 14 + kk.get("callout_dx", 0), kk["h"] / 2 + 6 + 8 * kk["callouts"]
-                    kk["callouts"] += 1
+                    stack_callout(kk, d, ex)
                     return d
                 doc.removeObject(d.Name)
         if tag:
@@ -2069,6 +2442,7 @@ def _position_dims(doc, page, view, hs, kk, out_dims, warnings, shape, vmap, mod
         for i, (p, _) in enumerate(pts):
             vals.append(p[k_] - (pts[i - 1][0][k_] if chain and i else edge))
         col_x = y_column(kk, sc, "", w=max(text_w(_w(v)) for v in vals)) if chain and axis_ == "y" else None
+        grp = object() if chain else None    # a chain stays in one row (stack_dims)
         prev = None                  # (vertex index, view coordinate, view point) of the last hole dimensioned
         for (ex, ey), h in pts:
             cv = (ex, ey)[k_]
@@ -2094,7 +2468,7 @@ def _position_dims(doc, page, view, hs, kk, out_dims, warnings, shape, vmap, mod
             if not chain:
                 kk[axis_] += 1
             out_dims.append((d, exp, what))
-            lay_add(kk, d, axis_, (bp[0] * sc, bp[1] * sc), (ex * sc, ey * sc), _w(exp))
+            lay_add(kk, d, axis_, (bp[0] * sc, bp[1] * sc), (ex * sc, ey * sc), _w(exp), group=grp)
             subs = _subs(d)
             prev = (int(subs[1][6:]), cv, (ex, ey)) if len(subs) > 1 and subs[1].startswith("Vertex") else None
         if chain:
@@ -2178,6 +2552,7 @@ def pocket_dims(doc, page, part, shape, view, groups, views_by_name, k_by_view, 
             miss(p, "%s dimensions (its outline is not drawn where the model has it)" % side)
             return
         texts = [_w(v) for _, v in todo]
+        grp = object()                       # location and size: one chain, one row (stack_dims)
         col_x = y_column(kk, sc, "", w=max(text_w(t) for t in texts)) if k_ == 1 else None
         y_row = kk["ylow"] * sc - off(kk["x"]) if k_ == 0 else None
         base_idx, base_pos = datum_vertex(doc, view, kk, shape, "left" if k_ == 0 else "low")
@@ -2200,7 +2575,7 @@ def pocket_dims(doc, page, part, shape, view, groups, views_by_name, k_by_view, 
                 continue
             label = "%s %s %s" % (POCKET_WORD[p["kind"]].lower(), what, "(%s)" % side if what == "location" else "")
             out_dims.append((d, exp, label.strip()))
-            lay_add(kk, d, "xy"[k_], (b_pos[0] * sc, b_pos[1] * sc), (tgt[0] * sc, tgt[1] * sc), _w(exp))
+            lay_add(kk, d, "xy"[k_], (b_pos[0] * sc, b_pos[1] * sc), (tgt[0] * sc, tgt[1] * sc), _w(exp), group=grp)
             if what == "location":
                 done["xy"[k_]].append(lo)
         if k_ == 0:
@@ -2215,8 +2590,7 @@ def pocket_dims(doc, page, part, shape, view, groups, views_by_name, k_by_view, 
             return None
         c = max(arcs, key=lambda c: sum(vmap(c["center"])) if c["center"] is not None else -1e18)
         d = add_dim(doc, page, view, "Radius", refs3d=[(part, "Edge%d" % (c["edge"] + 1))], text=txt)
-        d.X, d.Y = kk["w"] / 2 + 14 + kk.get("callout_dx", 0), kk["h"] / 2 + 6 + 8 * kk["callouts"]
-        kk["callouts"] += 1
+        stack_callout(kk, d, vmap(c["center"])[0] if c["center"] is not None else 0.0)
         out_dims.append((d, c["r"], "%s callout %s" % (POCKET_WORD[p["kind"]].lower(), txt), check))
         callouts.append((txt, view.Label, False))
         return c["edge"]
@@ -2344,11 +2718,80 @@ def view_lines(view):
     return horiz, vert
 
 
-def lay_add(kk, d, dirn, a, b, txt, fixed=False):
-    """Remember a generated linear dimension for declutter: anchors a, b and
-    the text (paper mm from the view centre). fixed: its text stays where it
-    is (a turned step's Ø) — the others keep clear of it."""
-    kk.setdefault("lay", []).append({"d": d, "dir": dirn, "a": a, "b": b, "w": text_w(txt), "fixed": fixed})
+def lay_add(kk, d, dirn, a, b, txt, fixed=False, group=None):
+    """Remember a generated linear dimension for stack_dims and declutter:
+    anchors a, b and the text (paper mm from the view centre). fixed: its text
+    stays where it is (a turned step's Ø) — the others keep clear of it.
+    group: a token the dimensions of one chain share (a hole pitch, a pocket's
+    location and size), so they stay in one row."""
+    kk.setdefault("lay", []).append({"d": d, "dir": dirn, "a": a, "b": b, "w": text_w(txt), "fixed": fixed,
+                                     "group": group})
+
+
+STACK_CLEAR = 1.5       # paper mm between two dimensions that share a row (their texts and arrowheads)
+
+
+def _occupied(e, k):
+    """(lo, hi) a stacked dimension takes along its row (k = 0, x) or column
+    (k = 1, y): its span, widened to its text — or, when the text does not fit
+    between the arrows, room for the text beside either end (declutter puts it
+    there)."""
+    lo, hi = sorted((e["a"][k], e["b"][k]))
+    size = e["w"] if k == 0 else DIM_FONT * 1.25
+    if hi - lo < size + 4:
+        return lo - size - 3, hi + size + 3
+    mid = (lo + hi) / 2
+    return min(lo, mid - size / 2) - STACK_CLEAR, max(hi, mid + size / 2) + STACK_CLEAR
+
+
+def stack_dims(kk, sc):
+    """Re-stack a view's generated linear dimensions so a smaller one sits
+    inside every larger one it overlaps (ISO 129-1): the shortest nearest the
+    outline, each further row or column out past all the shorter ones it
+    overlaps, so no extension line crosses a dimension line it need not.
+    Horizontal ones go in rows below the view (8 mm out, then DIM_STEP apart),
+    vertical ones in columns on its left (each line 3 mm out from the texts of
+    the column inside it). Dimensions that do not overlap share a row, and a
+    chain (lay_add group) stays in one. Turned Ø texts (fixed) stay put.
+    Returns (rows, columns)."""
+    used = [0, 0]
+    for k, dirn in ((0, "x"), (1, "y")):
+        units = {}
+        for e in kk.get("lay") or []:
+            if e["dir"] != dirn or e.get("fixed") or e.get("dead"):
+                continue
+            try:
+                X, Y = e["d"].X.Value, e["d"].Y.Value
+            except Exception:  # noqa: BLE001 — removed since
+                continue
+            if (k == 0 and Y > kk["ylow"] * sc) or (k == 1 and X > kk["xlow"] * sc):
+                continue                         # not in the rows below / the columns left (none are today)
+            units.setdefault(e.get("group") or id(e), []).append(e)
+        us = []
+        for members in units.values():
+            spans = [sorted((m["a"][k], m["b"][k])) for m in members]
+            us.append({"m": members, "lo": min(s[0] for s in spans), "hi": max(s[1] for s in spans),
+                       "occ": [_occupied(m, k) for m in members]})
+        # shortest first; of equal spans a chain first, so the plain one outside it keeps clear of the chain's
+        # inner extension lines
+        us.sort(key=lambda u: (round(u["hi"] - u["lo"], 3), -len(u["m"]), u["lo"]))
+        for i, u in enumerate(us):
+            u["row"] = 1 + max([p["row"] for p in us[:i] if any(a[0] < b[1] and b[0] < a[1]
+                                                                for a in u["occ"] for b in p["occ"])] or [-1])
+        n = 1 + max([u["row"] for u in us] or [-1])
+        used[k] = n
+        if k == 0:
+            for u in us:
+                for m in u["m"]:
+                    m["d"].Y = kk["ylow"] * sc - 8 - DIM_STEP * u["row"]
+        else:
+            line = kk["xlow"] * sc - 6 - (kk["y_reserve"] + 3 if kk.get("y_reserve") else 0)
+            for r in range(n):
+                col = [m for u in us if u["row"] == r for m in u["m"]]
+                for m in col:
+                    m["d"].X = line - m["w"] / 2
+                line -= max(m["w"] for m in col) + 3
+    return tuple(used)
 
 
 def turned_dims(doc, page, view, out_dims, shape, axis, apt, steps, kk, warnings, callouts, section=False,
@@ -2818,13 +3261,14 @@ def _lin_parts(kind, X, Y, w, a, b):
     return _text_box(X, Y, w), segs
 
 
-def _dim_parts(d):
+def _dim_parts(d, dy=0.0):
     """(text box, [segments]) of a dimension on the sheet, page mm: a linear
     one with its dimension and extension lines from where its ends are
-    drawn; a radius, diameter or callout its text only."""
+    drawn; a radius, diameter or callout its text only. dy: as it would be
+    with its text dy mm higher."""
     v = d.References2D[0][0]
     vx, vy = _page_xy(v)
-    X, Y, w = vx + d.X.Value, vy + d.Y.Value, text_w(dim_text(d))
+    X, Y, w = vx + d.X.Value, vy + d.Y.Value + dy, text_w(dim_text(d))
     if d.Type in ("DistanceX", "DistanceY", "Distance") and not d.References3D:
         pts = []
         for s in _subs(d):
@@ -2909,21 +3353,86 @@ def _place_hits(obst, tb, segs):
     return hits + [(what, False) for what, s in lines if _crosses(s, tb, 0.3)]
 
 
+def _nested_row(page, view, kind, a, b, w, ymin, obst):
+    """A place below the view for a new horizontal dimension that keeps the
+    smaller dimensions there inside the larger ones (as stack_dims stacks
+    them): a row it can share — nothing there overlaps it, the dimensions it
+    overlaps inside it are no longer than it and those outside no shorter —
+    else a row of its own at that level, the rows outside it moved out one
+    DIM_STEP. (x, y, moved: [(dimension, new y)]) when that place and the
+    moved dimensions clear what _sheet_obstacles lists; None when the new one
+    goes outside them all anyway, or cannot nest, or would run into something
+    (the caller then places it outward, as before)."""
+    vx, vy = _page_xy(view)
+    s0, s1 = sorted((a[0], b[0]))
+    x = (s0 + s1) / 2
+    occ = _occupied({"a": a, "b": b, "w": w}, 0)
+    rows = {}
+    for d in page_dims(page, view):
+        if d.Type != "DistanceX" or d.Y.Value >= ymin:
+            continue
+        try:
+            tb, segs = _dim_parts(d)
+        except Exception:  # noqa: BLE001
+            continue
+        if not segs:
+            continue
+        lo, hi = segs[0][0] - vx, segs[0][2] - vx
+        o = (min(lo, tb[0] - vx) - STACK_CLEAR, max(hi, tb[2] - vx) + STACK_CLEAR)
+        rows.setdefault(round(d.Y.Value, 3), []).append((d, hi - lo, o[0] < occ[1] and occ[0] < o[1]))
+    ys = sorted(rows, reverse=True)                  # the row nearest the outline first
+    L = s1 - s0
+    short = [i for i, y in enumerate(ys) if any(ov and n <= L + 1e-6 for _, n, ov in rows[y])]
+    long_ = [i for i, y in enumerate(ys) if any(ov and n > L + 1e-6 for _, n, ov in rows[y])]
+    at = 1 + max(short or [-1])                       # the first row it may take: past every shorter one
+    if at >= len(ys) or any(i < at for i in long_):
+        return None
+    tries = [(ys[i], []) for i in range(at, (min(long_) if long_ else len(ys)))
+             if not any(ov for _, _, ov in rows[ys[i]])]                        # a row it can share
+    if long_:                                         # … else its own row, the rows outside moved out
+        tries.append((ys[at], [(d, d.Y.Value - DIM_STEP) for y in ys[at:] for d, _, _ in rows[y]]))
+    areas, texts, lines, frame = obst
+    for y, moved in tries:
+        gone = set(d.Name for d, _ in moved)
+        after = []                                     # the moved ones where they go (page mm)
+        for d, ny in moved:
+            tb, segs = _dim_parts(d, ny - d.Y.Value)
+            after.append((d.Name, tb, segs))
+        own_t = [(n, t) for n, t in texts if n.split(" ")[0] not in gone] + [(n, t) for n, t, _ in after]
+        own_l = [(n, s_) for n, s_ in lines if n.split(" ")[0] not in gone] + \
+            [(n, s_) for n, _, ss in after for s_ in ss]
+        tb, segs = _lin_parts(kind, x, y, w, a, b)
+        if _place_hits((areas, own_t, own_l, frame), _shift(tb, vx, vy), [_shift(s_, vx, vy) for s_ in segs]) == [] \
+                and all(_place_hits((areas, [], [], frame), t, ss) == [] for _, t, ss in after):
+            return x, y, moved
+    return None
+
+
 def _default_dim_pos(page, view, kind, pa, pb, box, text, views):
-    """(x, y, hits): the text place of a new linear dimension of view, paper
-    mm from the view centre: the first place, outward from the dimensions
-    already on that side, right of the outline for a vertical one and below
-    it for a horizontal one — then the same on the other side (left: the
-    next column of the vertical dimensions there; above) — whose text,
-    dimension line and extension lines clear what _sheet_obstacles lists.
-    When none does, the first that at least clears the other views (else
-    the first on the sheet), with hits naming what it runs into."""
+    """(x, y, hits, moved): the text place of a new linear dimension of view,
+    paper mm from the view centre. A horizontal one first goes below the
+    view where it keeps the smaller dimensions there inside the larger ones
+    (_nested_row; moved: the dimensions that moved out a row for it, with
+    their new y). Else the first place, outward from the dimensions already
+    on that side, right of the outline for a vertical one and below it for a
+    horizontal one — then the same on the other side (left: the next column
+    of the vertical dimensions there; above) — whose text, dimension line and
+    extension lines clear what _sheet_obstacles lists. When none does, the
+    first that at least clears the other views (else the first on the sheet),
+    with hits naming what it runs into."""
     sc = view.Scale
     xmin, ymin, xmax, ymax = (c * sc for c in box)
     a, b = (pa[0] * sc, pa[1] * sc), (pb[0] * sc, pb[1] * sc)
     w = text_w(text)
     horizontal = kind == "DistanceX" or (kind == "Distance" and abs(a[0] - b[0]) >= abs(a[1] - b[1]))
     stacked = [d for d in page_dims(page, view) if d.Type in ("DistanceX" if horizontal else "DistanceY", "Distance")]
+    if kind == "DistanceX":
+        try:
+            nest = _nested_row(page, view, kind, a, b, w, ymin, _sheet_obstacles(page, view, views))
+        except Exception:  # noqa: BLE001 — placed outward instead
+            nest = None
+        if nest:
+            return nest[0], nest[1], [], nest[2]
     cands = []                              # (side, level out, x, y): below / right first
     if horizontal:
         x = (a[0] + b[0]) / 2
@@ -2947,11 +3456,11 @@ def _default_dim_pos(page, view, kind, pa, pb, box, text, views):
         if hits is None:
             continue
         if not hits:
-            return x, y, []
+            return x, y, [], []
         key = (any(v for _, v in hits), i)
         if best is None or key < best[0]:
             best = (key, x, y, [what for what, _ in hits])
-    return best[1:] if best else (cands[0][2], cands[0][3], ["the edge of the drawing area"])
+    return best[1:] + ([], ) if best else (cands[0][2], cands[0][3], ["the edge of the drawing area"], [])
 
 
 def _resolve_end(doc, views, view, ref):
@@ -3154,6 +3663,7 @@ def _dimension(doc, page, views, op):
         truth, why = _model_distance(view, typ, ends)
     if why and not op.get("text"):
         raise DrawingError(why)
+    moved = []
     if ox is not None and oy is not None:
         x, y, hits = ox, oy, []
     else:
@@ -3161,7 +3671,9 @@ def _dimension(doc, page, views, op):
         (ua, va), (ub, vb) = ends[0]["pos"], ends[1]["pos"]
         shows = {"DistanceX": abs(ua - ub), "DistanceY": abs(va - vb)}.get(typ, math.hypot(ua - ub, va - vb))
         label = str(op.get("text") or _w(shows)) + (" " + tol[0] if tol else "")
-        x, y, hits = _default_dim_pos(page, view, typ, ends[0]["pos"], ends[1]["pos"], box, label, views)
+        x, y, hits, moved = _default_dim_pos(page, view, typ, ends[0]["pos"], ends[1]["pos"], box, label, views)
+        if ox is not None or oy is not None:
+            moved = []                       # one of x/y given: no room made for it
         x, y = (x if ox is None else ox), (y if oy is None else oy)
     if "line" in ends[0]:                    # parallel faces seen edge-on: their ends nearest the dimension line
         t2 = ends[0]["line"][1]
@@ -3211,6 +3723,10 @@ def _dimension(doc, page, views, op):
     except BaseException:
         cleanup(d)
         raise
+    for dm, ny in moved:                     # the larger dimensions it sits inside, out a row
+        dm.Y = ny
+    if moved:
+        doc.recompute()
     if ox is not None or oy is not None:
         where = "at (%s, %s) — your x/y: paper mm from the %s view centre" % (_w(x), _w(y), view.Label)
     elif hits:
@@ -3220,6 +3736,9 @@ def _dimension(doc, page, views, op):
     else:
         where = "at (%s, %s) mm from the %s view centre, outside the outline (move it with move)" % (
             _w(x), _w(y), view.Label)
+    if moved:
+        where += "; inside the larger dimensions it overlaps, which moved out a row (%s)" % ", ".join(
+            dm.Name for dm, _ in moved)
     shown = ""
     if op.get("text"):
         shown = " text '%s' (%s)" % (op["text"], "the model value is %s" % fmt(truth, 3) if truth is not None else
@@ -3943,6 +4462,13 @@ def _create_sheet(args, spec, project, tmp):
             flat_bend_lines(doc, page, fv, kf, flat["lines"], sheet, warnings)
     doc.recompute()
     pump(10)
+    for v in views:                              # smaller dimensions inside larger ones, before texts move
+        if v is not None and "box" in k_by_view.get(v.Name, {}):
+            stack_dims(k_by_view[v.Name], v.Scale)
+    for kv in k_by_view.values():                # callout rows, so their leaders do not cross
+        callout_rows(kv)
+    doc.recompute()
+    pump(5)
     moved = sum(declutter(kv) for kv in k_by_view.values())
     if moved:
         doc.recompute()
@@ -4005,12 +4531,6 @@ def _create_sheet(args, spec, project, tmp):
             cw = em_width(SECTION_CAPTION, CAPTION_SIZE * EM) / 2 + 2       # kept off the drawing frame
             add_caption(doc, page, page.Name + "_SectionCaption", SECTION_CAPTION, max(vp["x"], 24.0 + cw),
                         vp["y"] + low - DIM_FONT - 3 - text_h(CAPTION_SIZE) / 2)
-        if vp.get("label"):                  # the iso view's own scale
-            a = doc.addObject("TechDraw::DrawViewAnnotation", page.Name + "_IsoScale")
-            page.addView(a)
-            a.Text = [vp["label"]]
-            a.TextSize = NOTE_SIZE
-            a.X, a.Y = vp["x"], vp["y"] - vp["h"] / 2 - 4
     page.addProperty("App::PropertyString", "FcSource", "fclib", "what this sheet was drawn from (JSON)")
     # sheet_status: current only while the shape (sig), what the sheet shows of it (content) and the drawing
     # spec the server derived from drawings.json + project.json (spec_hash) are all unchanged
@@ -4020,7 +4540,25 @@ def _create_sheet(args, spec, project, tmp):
     doc.recompute()
     pump(10)
     before_ops = set(d.Name for d in page_dims(page))
+    at_before = {v.Name: _page_xy(v) for v in views if v is not None}
     ops_done, ops_failed = apply_ops(doc, page, spec.get("ops") or [])
+    # the views spaced and placed from what they carry now — the ops' dimensions too — unless an op moved one
+    held = [v.Label for v in views if v is not None and any(
+        abs(a - b) > 1e-6 for a, b in zip(_page_xy(v), at_before.get(v.Name, _page_xy(v))))]
+    place_views(doc, page, views, lay, section, keep=bool(held))
+    if held:
+        lay["remarks"].append("views kept where the ops put them (%s moved by an op), not re-arranged" % ", ".join(
+            held))
+    for vp in lay["views"]:
+        if vp["name"] == "iso" and vp.get("label"):      # the iso view's own scale
+            a = doc.addObject("TechDraw::DrawViewAnnotation", page.Name + "_IsoScale")
+            page.addView(a)
+            a.Text = [vp["label"]]
+            a.TextSize = NOTE_SIZE
+            low = vp["unit_box"][1] * vp["scale"] if vp.get("unit_box") else -vp["h"] / 2   # its drawn bottom
+            a.X, a.Y = vp["x"], vp["y"] + low - 4
+    doc.recompute()
+    pump(5)
     present = set(d.Name for d in page_dims(page))
     gen_ok = [c["name"] for c in checked if c["ok"]]
     kept = [n for n in gen_ok if n in present]
