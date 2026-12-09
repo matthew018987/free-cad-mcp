@@ -51,6 +51,7 @@ from PySide6 import QtCore, QtGui, QtSvg, QtWidgets  # noqa: E402
 
 import analysis as an  # noqa: E402
 import fclib as fc  # noqa: E402
+import processes  # noqa: E402
 
 # In the GUI, visibility comes from the view providers, not the file: a document
 # saved by the console worker opens with everything hidden. Ignore it here.
@@ -233,17 +234,19 @@ def _outer_cylindrical(shape, a, p):
 
 
 def detect_style(shape, process=None):
-    """(style, axis, axis point, why). The part's process decides first:
-    laser/sheet → plate, turning → turned. Otherwise (cnc, fdm, sla, unknown):
+    """(style, axis, axis point, why). The part's process decides first (its
+    drawing_style in processes.py, aliases resolved): laser/sheet → plate,
+    turning → turned. Otherwise (cnc, fdm, sla, unknown):
     plate when it is a uniform extrusion at most a quarter as thick as it is
     wide; turned only when ≥ 85 % of the surface is turned about one axis AND
     the outside is that turned cylinder (a plate with one big bore is not a
     lathe part); else prismatic."""
     proc = (process or "").strip().lower()
+    style = processes.field(processes.resolve(proc), "drawing_style")
     a, p, frac = turned_axis(shape)
-    if proc in ("laser", "sheet", "waterjet"):
+    if style == "plate":
         return "plate", None, None, "process %s" % proc
-    if proc in ("turning", "lathe"):
+    if style == "turned":
         if a is not None and frac >= 0.5:
             return "turned", a, p, "process %s" % proc
     import manufacture as mf
@@ -255,7 +258,7 @@ def detect_style(shape, process=None):
     if a is not None and frac >= 0.85 and _outer_cylindrical(shape, a, p):
         return "turned", a, p, "axisymmetric (%d %% of the surface turned)" % round(100 * frac)
     return "prismatic", None, None, "not a uniform plate or a turned part" + (
-        " (process %s, but not mostly turned)" % proc if proc in ("turning", "lathe") else "")
+        " (process %s, but not mostly turned)" % proc if style == "turned" else "")
 
 
 # --------------------------------------------------------- turned steps
@@ -2997,7 +3000,8 @@ def notes_for(spec, project, part, threaded=False, chamfer=0.0, comp=0.0, thread
     as written — "k6" is a shaft fit, "K6" a hole fit, "mm" is not "MM".
     threads: [(FcThreads record, drawn on a view)] → one THREAD line each;
     sheet: FcSheet data → thickness, bend table and flat pattern lines."""
-    proc = (spec.get("process") or project.get("process") or "").lower()
+    proc = processes.resolve(spec.get("process") or project.get("process") or "")
+    fam = processes.family(proc)
     mat = spec.get("material") or (project.get("material") or {}).get("name", "")
     lines = []
     if mat:
@@ -3007,7 +3011,7 @@ def notes_for(spec, project, part, threaded=False, chamfer=0.0, comp=0.0, thread
     lines.append("DIMENSIONS IN mm. DO NOT SCALE.")
     if sheet:
         lines += sheet_notes(sheet)
-    if proc in ("cnc", "turning", "lathe"):
+    if fam == "subtractive":
         # one edge note, matching the model: its chamfers, or break the sharp edges
         if chamfer is None:
             lines.append("CHAMFERS AS SHOWN")
@@ -3017,8 +3021,10 @@ def notes_for(spec, project, part, threaded=False, chamfer=0.0, comp=0.0, thread
             lines.append("CHAMFERS %s × 45° UNLESS STATED" % _w(chamfer))
         else:
             lines.append("BREAK SHARP EDGES 0.2–0.5 × 45°")
-        lines.append("SURFACE ROUGHNESS Ra 3.2 UNLESS STATED")
-    if proc in ("fdm", "sla"):
+        ra = processes.field(proc, "general_surface")
+        if ra:
+            lines.append("SURFACE ROUGHNESS Ra %s UNLESS STATED" % _w(ra))
+    if fam == "print":
         if comp and comp > 0:
             lines.append("HOLES MODELLED +%s mm FOR PRINTING — PRINT AS MODELLED, NO FURTHER HOLE COMPENSATION"
                          % _w(comp))

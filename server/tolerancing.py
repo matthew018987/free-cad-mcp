@@ -25,6 +25,7 @@ import math
 import random
 import re
 
+import processes
 import standards
 
 
@@ -977,7 +978,7 @@ def surface_svg(e, h=3.5, orient="up", leader=None, general=False, process=None)
     req = "Ra %s" % _g(e["ra"]) if e.get("ra") is not None else "Rz %s" % _g(e["rz"])
     removal = e.get("removal")
     if removal is None:
-        removal = True if (process or "cnc") in ("cnc", "turning") else "any"
+        removal = True if processes.family(process or "cnc") == "subtractive" else "any"
     s = _Svg(h / 10.0, rotate=orient == "right" and not leader)
     H1, H2 = h * 5.0 / 3.5, 3.0 * h
     c60 = 1.0 / math.tan(math.radians(60))
@@ -1882,18 +1883,20 @@ def parse_ra(v):
 
 def general_spec(project, label=None, process=None):
     """(general tolerance, general surface Ra in µm or None) for a part with a scheme. cnc and turning
-    parts take ISO 2768-mK (docs/tolerancing-plan.md §10, decision 3): a spec that names no geometrical
-    class gets K. The general surface is parts.<Part>.general_surface, else drawing.general_surface,
-    else Ra 3.2 on cnc and turning parts (the note their drawings already carry)."""
+    parts take ISO 2768-mK (docs/tolerancing-plan.md §10, decision 3; the process registry's
+    general_tolerance): a spec that names no geometrical class gets K. The general surface is
+    parts.<Part>.general_surface, else drawing.general_surface, else the process's general_surface (Ra 3.2
+    on cnc and turning parts, the note their drawings already carry)."""
     project = project or {}
     d = project.get("drawing") or {}
     gt = str(d.get("general_tolerance") or "ISO 2768-m").strip()
-    if process in ("cnc", "turning") and "2768" in gt and not standards.parse_general_geometric(gt):
-        gt += "K"
+    k = standards.parse_general_geometric(processes.field(process, "general_tolerance") or "")
+    if k and "2768" in gt and not standards.parse_general_geometric(gt):
+        gt += k
     pc = ((project.get("parts") or {}).get(label) or {}) if label else {}
     gs = pc.get("general_surface", d.get("general_surface"))
     if gs in (None, ""):
-        return gt, (3.2 if process in ("cnc", "turning") else None)
+        return gt, processes.field(process, "general_surface")
     return gt, parse_ra(gs)
 
 
@@ -1903,8 +1906,6 @@ CAPABILITY_KIND = {"straightness": "form", "flatness": "form", "roundness": "for
                    "position": "position", "coaxiality": "position", "symmetry": "position",
                    "circular_runout": "runout", "total_runout": "runout"}
 _GENERAL_GEOMETRIC = ("straightness", "flatness", "perpendicularity", "symmetry", "circular_runout")
-PROCESS_WORDS = {"cnc": "CNC milling", "turning": "CNC turning", "fdm": "FDM printing", "sla": "resin printing",
-                 "laser": "laser cutting", "sheet": "sheet metal work"}
 
 
 def _cap_value(kind, v):
@@ -1971,7 +1972,7 @@ def capability_findings(items, process, table=None, general=None, general_ra=Non
     proc = str(process or "").strip().lower()
     if proc not in standards.CAPABILITY or not items:
         return []
-    words = PROCESS_WORDS.get(proc, proc)
+    words = processes.field(proc, "words") or proc
     out, tight = [], 0
     for it in items:
         e, f, nom = it["entry"], it.get("feature") or {}, it.get("nominal")

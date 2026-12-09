@@ -464,7 +464,8 @@ freecad-design/
   .mcp.json            {"mcpServers": {"freecad": {"command": "/bin/sh",
                           "args": ["${CLAUDE_PLUGIN_ROOT}/server/launch.sh"]}}}
   server/              launch.sh (finds FreeCAD's bundled python), freecad_mcp.py, worker.py,
-                       drawing_worker.py, fclib.py, analysis.py, render.py, manufacture.py, standards.py
+                       drawing_worker.py, fclib.py, analysis.py, render.py, manufacture.py, processes.py,
+                       standards.py …
   skills/freecad-design/SKILL.md + references/
   commands/            new-part.md, check.md, drawing.md, release.md
   freecad-addon/       FreeCADMCPReload/ (addon) + MCP_Reload.FCMacro
@@ -610,7 +611,8 @@ package first) follow.
 | `server/scene.py`, `server/viewer.py`, `server/viewer/` (`index.html`, `viewer.js`), `tests/test_viewer.py` | Live 3D viewer: per-build glTF scene, self-contained three.js page and its scene.js / model.js feed (rotate, section with caps, part toggles, x-ray, measure, checks) |
 | `server/analysis.py` | Worker side: introspection in global coordinates (containers, links), hole detection, geometry references, `measure`, `check_fit`, `section` (+ matplotlib plot with zoomed insets), `checks.json` evaluation, snapshots and GUI-edit diffs |
 | `server/fileutil.py` | Stdlib helpers shared by the server and the workers: file hashes and numbered revisions (`<stem>.rNN.FCStd`) |
-| `server/standards.py` | Stdlib tables shared by the server and fclib: ISO 261/262, 273, 4762 + DIN 974-1, 10642, 7380, 4032, 7089, ISO 286 (IT6–8, up to 250 mm), heat-set inserts (vendor-typical), process rules; for M6: ISO 273 hole classes, IT grades to 500 mm, ISO 2768-2 (withdrawn 2021, still the shops' "mK"), ISO 492 bearing widths, the preferred Ra series and per-process capability (rule) |
+| `server/processes.py` | Process registry (stdlib): one entry per process (aliases, labels, family, default material, minimum wall, rules, release formats, drawing, general tolerance and surface, capability, drawing style, `create_project` template, the README's send line, DFM/cost/simulate handler names); the tool-schema enums and every process table are read from it |
+| `server/standards.py` | Stdlib tables shared by the server and fclib: ISO 261/262, 273, 4762 + DIN 974-1, 10642, 7380, 4032, 7089, ISO 286 (IT6–8, up to 250 mm), heat-set inserts (vendor-typical), process rules (re-exported from processes.py); for M6: ISO 273 hole classes, IT grades to 500 mm, ISO 2768-2 (withdrawn 2021, still the shops' "mK"), ISO 492 bearing widths, the preferred Ra series and per-process capability (rule) |
 | `tests/test_core_loop.py` | M1: end-to-end checks over stdio with real FreeCAD (50) |
 | `tests/test_verification.py`, `tests/fixtures/fitlab/` | M2: verification against a fixture with known answers (56) |
 | `tests/mcp_client.py` | Shared stdio JSON-RPC test client |

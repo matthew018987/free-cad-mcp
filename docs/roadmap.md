@@ -75,7 +75,7 @@ Gaps to close first:
    `NEEDS_DRAWING`, `PROCESS_NAME`, `GENERAL_TOL_PRINT` and several
    `process in (…)` tests; `standards.MIN_WALL` and `PROCESS_RULES`;
    `fclib._norm_process`; the drawing worker and `op_release_prepare`. Four new
-   processes would multiply that. → F1
+   processes would multiply that. → F1 (done: each one now reads `processes.py`)
 2. **`.history/rNNNN/` keeps the inputs and the report, not the geometry, and
    not the files in `refs/`** (only their hash, inside `inputs_sha1`). An old
    revision can't be rendered, and can't be rebuilt exactly once a reference
@@ -99,7 +99,7 @@ Gaps to close first:
 
 ## 2. Foundations
 
-### F1. Process registry: `server/processes.py` (S)
+### F1. Process registry: `server/processes.py` (S) — landed
 One stdlib table that the server, the workers and fclib import, like
 `standards.py`. Per process: `id`, aliases, label, family (print, subtractive,
 sheet, formative, fabricated), default material and density, minimum wall,

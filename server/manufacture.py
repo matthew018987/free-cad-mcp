@@ -14,12 +14,14 @@ import json
 import math
 import os
 import time
+import types
 import zipfile
 
 import FreeCAD as App
 import Part
 
 import analysis as an
+import processes
 import standards
 
 Vector = App.Vector
@@ -578,9 +580,6 @@ def _seg_dist(p, a, b):
 
 # --------------------------------------------------------------------- DFM
 
-PROCESS_ALIASES = {"3dp": "fdm", "print": "fdm", "fff": "fdm", "resin": "sla", "milling": "cnc", "mill": "cnc",
-                   "lathe": "turning", "turn": "turning", "waterjet": "laser", "router": "laser",
-                   "sheetmetal": "sheet"}
 MIN_WALL = standards.MIN_WALL         # one table for check_manufacturing and lookup_standard's rules
 PRINT_VOLUME = {"fdm": (250.0, 210.0, 220.0), "sla": (143.0, 89.0, 175.0)}
 UPS = {"+Z": Vector(0, 0, 1), "-Z": Vector(0, 0, -1), "+X": Vector(1, 0, 0), "-X": Vector(-1, 0, 0),
@@ -588,8 +587,7 @@ UPS = {"+Z": Vector(0, 0, 1), "-Z": Vector(0, 0, -1), "+X": Vector(1, 0, 0), "-X
 
 
 def norm_process(p):
-    p = str(p or "").lower().replace("-", "").replace(" ", "")
-    return PROCESS_ALIASES.get(p, p)
+    return processes.resolve(p)
 
 
 def _finding(sev, msg, where=None):
@@ -889,14 +887,11 @@ def machining_access(shape):
             "corners": corners, "across_radii": sorted(set(round(g["r"], 4) for g in part if not g["corner"]))}
 
 
-NOT_PRINTED = ("cnc", "turning", "laser", "sheet")
-
-
 def built_process(project, label):
     """The process a part is built for (its holes compensated for): parts.<label>.process → process → fdm."""
     project = project or {}
     return norm_process(((project.get("parts") or {}).get(label) or {}).get("process") or project.get("process")
-                        or "fdm")
+                        or processes.DEFAULT)
 
 
 def print_comp_text(comp, process, label, built=None):
@@ -906,13 +901,14 @@ def print_comp_text(comp, process, label, built=None):
            "remove compensation=… from its fc.holes(...) calls in model.py (or set it to 0) and build again")
     return ("holes are modelled %s mm larger in diameter by the 3D-print hole compensation, so the model's holes are "
             "oversize for %s — rebuild with compensation 0 before %s: %s" % (
-                _g(comp), PROCESS_NAME.get(process, process), "cutting" if process in ("laser", "sheet")
-                else "machining", fix))
+                _g(comp), process_name(process),
+                "cutting" if processes.family(process) == "sheet" else "machining", fix))
 
 
 def dfm(obj, process, project=None, extra=None):
-    """Manufacturability findings for one part and process. extra: more findings to judge with them (the
-    tolerance capability of its tolerances.json scheme)."""
+    """Manufacturability findings for one part and process: the checks every part gets, then the process's
+    own DFM handler (processes.py handlers.dfm). extra: more findings to judge with them (the tolerance
+    capability of its tolerances.json scheme)."""
     process = norm_process(process)
     shape = an.global_shape(obj)
     bb = an.tight_bb(shape)
@@ -926,183 +922,225 @@ def dfm(obj, process, project=None, extra=None):
     project = project or {}
     minwall = float(((project.get("dfm") or {}).get("min_wall_mm")) or MIN_WALL.get(process, 1.0))
     comp = max([float(getattr(h, "FcHoleComp", 0.0) or 0.0) for h in hole_feats] or [0.0])
-    if comp > 0 and process in NOT_PRINTED:
+    fam = processes.family(process)                 # None: an unknown process
+    if comp > 0 and fam not in (None, "print"):
         F.append(dict(_finding("warn", print_comp_text(comp, process, obj.Label, built_process(project, obj.Label))),
                       code="print_comp"))
-    if process in ("fdm", "sla"):
-        ori = print_orientation(shape)
-        best = ori[0]
-        want = (((project or {}).get("parts") or {}).get(obj.Label) or {}).get("print_up")
-        if want:
-            # chosen for strength (layers along the bending stress) rather than overhang and bed contact
-            try:
-                w = _norm_up(want)
-            except MfgError as e:
-                F.append(_finding("error", "parts.%s.print_up: %s" % (obj.Label, e)))
-                w = None
-            chosen = next((o for o in ori if o["up"] == w), None)
-            if chosen is not None:
-                if chosen is not best:
-                    F.append(_finding("info", "print orientation set in project.json (parts.%s.print_up %s); by "
-                                      "overhang and bed contact alone the best would be to %s" % (
-                                          obj.Label, w, bed_face_words(best["up"]))))
-                best = chosen
-        out["metrics"]["orientation"] = best
-        F.append(_finding("info", "print with %s: overhang %.0f mm², bed contact %.0f mm², height %s mm" % (
-            bed_face_words(best["up"]), best["overhang_mm2"], best["contact_mm2"], fmt(best["height"], 1))))
-        if best["contact_mm2"] < 20:
-            F.append(_finding("warn", "little flat area on the bed in the best orientation — add a brim or a flat"))
-        if best["overhang_mm2"] > 0.05 * shape.Area:
-            F.append(_finding("warn", "%s mm² of overhang beyond 45° even in the best orientation — needs supports "
-                              "or a chamfer/teardrop redesign" % fmt(best["overhang_mm2"], 0)))
-        vol = (project.get("printer") or {}).get("volume") or PRINT_VOLUME.get(process)
-        size = sorted([bb.XLength, bb.YLength, bb.ZLength])
-        if vol and any(s > v for s, v in zip(size, sorted(vol))):
-            F.append(_finding("error", "part %s × %s × %s mm does not fit the build volume %s" % (
-                fmt(bb.XLength, 1), fmt(bb.YLength, 1), fmt(bb.ZLength, 1), " × ".join("%g" % v for v in vol))))
-        up = UPS[best["up"]]
-        for h in holes:
-            d = h["diameters"][0]
-            if d < (2.0 if process == "fdm" else 1.0):
-                F.append(_finding("warn", "hole Ø%s is below the reliable printable size — drill it out after "
-                                  "printing" % fmt(d, 2), an._pt(h["at"])))
-            if abs(h["axis"].dot(up)) < 0.1 and max(h["diameters"]) > 6 and process == "fdm":
-                F.append(_finding("warn", "horizontal hole Ø%s in the print orientation: its top will sag — use a "
-                                  "teardrop or flat-topped profile" % fmt(max(h["diameters"]), 1), an._pt(h["at"])))
-        for hf in hole_feats:
-            if hf.Threaded and process == "fdm":
-                F.append(_finding("warn", "%s is tapped into plastic (%s) — prefer heat-set inserts ('M3 insert') or "
-                                  "a nut trap" % (hf.Label, hf.ThreadSize)))
-    if process in ("fdm", "sla", "cnc"):
-        t, where, n = wall_thickness(shape)
-        out["metrics"]["min_wall"] = t
-        if t is not None and t < minwall:
-            F.append(_finding("warn", "thinnest wall %s mm < %s mm for %s" % (fmt(t, 2), fmt(minwall, 2), process),
-                              an._pt(where)))
-        elif t is not None:
-            F.append(_finding("info", "thinnest wall %s mm (≥ %s ✓, %d samples)" % (fmt(t, 2), fmt(minwall, 2), n)))
-    if process == "cnc":
-        bad = corner_problems(shape)
-        vertical = [c for c in bad if _axis_aligned(an._canon(c["dir"]))[0]]
-        angled = [c for c in bad if not _axis_aligned(an._canon(c["dir"]))[0]]
-        by_axis = {}
-        for c in vertical:
-            by_axis.setdefault(an._axis_name(an._canon(c["dir"])), []).append(c)
-        for ax, cs in by_axis.items():
-            F.append(_finding("warn", "%d sharp internal corner(s) along %s that an end mill cannot reach as a floor "
-                              "corner — add fillets ≥ 1 mm (ideally ≥ ⅓ of the pocket depth) or accept tool-radius "
-                              "corners on the drawing" % (len(cs), ax), an._pt(cs[0]["mid"])))
-        if angled:
-            F.append(_finding("warn", "%d sharp internal corner(s) at an angle to every machine axis — need a ball "
-                              "end mill, 4/5-axis machining or a fillet" % len(angled), an._pt(angled[0]["mid"])))
-        out["metrics"]["sharp_internal_corners"] = len(bad)
-        compound = 0
-        for f in shape.Faces:
-            if f.Surface.__class__.__name__ != "Plane":
-                continue
-            nv = _fn(f, f.CenterOfMass)
-            if not _axis_aligned(nv)[0] and min(abs(nv.x), abs(nv.y), abs(nv.z)) > 1e-6:
-                compound += 1                  # tilted to all three axes: not a side-milled wall
-        acc = machining_access(shape)
-        fd = acc["feature_dirs"]
-        out["metrics"].update(setups_estimate=max(1, len(fd)), feature_access=fd, outer_sides=acc["outer"])
-        F.append(_finding("info", "%s; outer faces from %d side(s) (facing and profiling)" % (
-            "features need access from %s" % " and ".join(fd) if fd else "no features beyond the outer faces",
-            len(acc["outer"]))))
-        if acc["unreachable"]:
-            F.append(_finding("info", "%d feature face(s) cannot be reached straight along any machine axis — check "
-                              "for undercuts (T-slots, dovetails, internal grooves) that need special cutters or "
-                              "a redesign" % acc["unreachable"]))
-        if acc["corners"]:
-            rmin = min(c["r"] for c in acc["corners"])
-            deep = [c for c in acc["corners"] if c["depth"] > 4 * 2 * c["r"] + 1e-6]
-            dmax = max(c["depth"] for c in acc["corners"] if abs(c["r"] - rmin) < 1e-6)
-            out["metrics"].update(min_corner_radius=rmin, max_tool_d=2 * rmin)
-            F.append(_finding("info", "internal corners R%s → end mill ≤ Ø%s%s" % (
-                _g(rmin), _g(2 * rmin), "" if deep else " (pocket depth %s ≤ 4 × Ø%s ✓)" % (_g(dmax), _g(2 * rmin)))))
-            by_r = {}
-            for c in deep:
-                by_r.setdefault(round(c["r"], 4), []).append(c)
-            for r, cs in sorted(by_r.items()):
-                dd = max(c["depth"] for c in cs)
-                F.append(_finding("warn", "%d internal corner(s) R%s on walls up to %s mm deep — deeper than 4 × the "
-                                  "Ø%s end mill that fits them; use corner radii ≥ R%s (depth ÷ 8) or a shallower "
-                                  "pocket" % (len(cs), _g(r), _g(dd), _g(2 * r), _g(math.ceil(dd / 8.0 * 10) / 10.0)),
-                                  an._pt(cs[0]["at"])))
-        if acc["across_radii"]:
-            ar = acc["across_radii"]
-            F.append(_finding("info", "concave radii %s across the cutting direction (floor fillets, grooves, "
-                              "half-bores) → ball or bull-nose end mill, corner radius ≤ R%s" % (
-                                  ", ".join("R%s" % _g(x) for x in ar), _g(ar[0]))))
-        if compound:
-            F.append(_finding("warn", "%d face(s) tilted to all three machine axes — need a 4/5-axis machine, an "
-                              "angled fixture or a redesign" % compound))
-        for h in holes:
-            if not h["through"] and h["depth"] > 10 * h["diameters"][0]:
-                F.append(_finding("warn", "blind hole Ø%s is %s deep (> 10 × D) — gun drilling or redesign" % (
-                    fmt(h["diameters"][0], 2), fmt(h["depth"], 1)), an._pt(h["at"])))
-    if process == "turning":
-        import drawing_support as ds
-        axis, apt, frac = ds.turned_axis(shape)
-        out["metrics"]["turned_fraction"] = frac
-        if axis is None or frac < 0.85:
-            F.append(_finding("error", "only %d %% of the surface is turned about one axis — this is a milled part"
-                              % round(100 * frac)))
-        else:
-            radii = [f.Surface.Radius for f in shape.Faces if f.Surface.__class__.__name__ == "Cylinder"
-                     and abs(abs(f.Surface.Axis.dot(axis)) - 1) < 1e-6 and not an._is_concave(f)]
-            # bar and L/D from the largest diameter of the whole part (a cone head, ball or bead can
-            # be larger than every cylinder); the slenderest section from the cylinders
-            rmax, length = turned_size(shape, axis, apt)
-            dmax, length = round(2 * rmax, 4), round(length, 4)
-            dmin = 2 * min(radii) if radii else 0
-            bar = standards.bar_for(dmax) if dmax else None
-            out["metrics"].update(length=length, max_d=dmax, min_d=dmin, bar_d=bar, cut_length=length + 3.0)
-            ratio = length / dmax if dmax else 0
-            F.append(_finding("info", "%s; finished length %s, cut length ≥ %s (L/D %s)" % (
-                stock_words(dmax, bar), _g(length, 1), _g(length + 3.0, 1), fmt(ratio, 1))))
-            if ratio > 6:
-                F.append(_finding("warn", "L/D %s > 6 — needs a tailstock and steady rest; consider shortening" % fmt(ratio, 1)))
-            elif ratio > 3:
-                F.append(_finding("info", "L/D %s > 3 — will need tailstock support" % fmt(ratio, 1)))
-            if frac < 0.999:
-                F.append(_finding("info", "non-turned features (cross holes, flats) need a secondary drilling/milling op"))
-            if dmin and dmin < 2:
-                F.append(_finding("warn", "Ø%s section is very slender for turning" % fmt(dmin, 2)))
-            threads = json.loads(getattr(obj, "FcThreads", "") or "[]")
-            for t in threads:
-                F.append(_finding("info", "external thread %s×%s-%s, %s long" % (
-                    t["size"], t["pitch"], t["fit"], fmt(t["length"], 1))))
     sheet = sheet_of(obj)
-    if sheet is not None and process in ("fdm", "sla", "cnc", "turning"):
+    check = processes.handler(process, "dfm")
+    if check is not None:
+        check(DfmContext(obj=obj, process=process, project=project, shape=shape, bb=bb, holes=holes,
+                         hole_feats=hole_feats, minwall=minwall, sheet=sheet, out=out))
+    if sheet is not None and fam not in (None, "sheet"):
         F.append(_finding("warn", "built as bent sheet metal (fc.sheet_metal) but its process is %s — set project.json "
                           "parts.%s.process to \"sheet\" for the flat pattern and bend checks" % (process, obj.Label)))
-    if sheet is not None and process in ("laser", "sheet") and (sheet.get("bends") or process == "sheet"):
-        _dfm_sheet(obj, shape, sheet, process, out)
-    elif process in ("laser", "sheet"):
-        prof = flat_profile(shape)
-        out["metrics"]["thickness"] = prof["thickness"]
-        if not prof["uniform"]:
-            F.append(_finding("error", "not a uniform plate — pockets, steps or chamfers cannot be cut from sheet%s" % (
-                "; a bent part is built with fc.sheet_metal (flanges, bends, flat pattern)" if process == "sheet"
-                else "")))
-        else:
-            F.append(_finding("info", "cut from %s mm sheet, profile %s × %s mm" % (
-                fmt(prof["thickness"], 2), fmt(prof["size"][0], 1), fmt(prof["size"][1], 1))))
-        small = {}
-        for h in holes:
-            if h["diameters"][0] < prof["thickness"]:
-                small.setdefault(round(h["diameters"][0], 3), []).append(h)
-        for d, hs in sorted(small.items()):
-            F.append(_finding("warn", "%d× hole Ø%s smaller than the sheet thickness %s — may not cut cleanly in "
-                              "metal (fine in plastics/wood)" % (len(hs), fmt(d, 2), fmt(prof["thickness"], 2)),
-                              an._pt(hs[0]["at"])))
-    if process not in ("fdm", "sla", "cnc", "turning", "laser", "sheet"):
-        F.append(_finding("error", "unknown process %r (fdm, sla, cnc, turning, laser, sheet)" % process))
+    if fam is None:
+        F.append(_finding("error", "unknown process %r (%s)" % (process, ", ".join(processes.IDS))))
     F.extend(dict(f, where=f.get("where")) for f in extra or [])
     sev = [f["severity"] for f in F]
     out["verdict"] = "blocked" if "error" in sev else ("check" if "warn" in sev else "ok")
     return out
+
+
+class DfmContext(types.SimpleNamespace):
+    """What a process's DFM handler gets (attributes): obj, process (its id), project (project.json),
+    shape (global) and bb (its tight bounding box), holes (analysis.detect_holes) and hole_feats (the
+    PartDesign::Hole features), minwall (mm), sheet (FcSheet data or None), and out, the result being
+    built: the handler appends to out["findings"] and sets out["metrics"]."""
+
+
+def dfm_print(ctx):
+    """fdm, sla: print orientation, overhang, bed contact, build volume, small, horizontal and tapped
+    holes, then the walls."""
+    obj, shape, bb, process, project = ctx.obj, ctx.shape, ctx.bb, ctx.process, ctx.project
+    holes, hole_feats = ctx.holes, ctx.hole_feats
+    out, F = ctx.out, ctx.out["findings"]
+    ori = print_orientation(shape)
+    best = ori[0]
+    want = (((project or {}).get("parts") or {}).get(obj.Label) or {}).get("print_up")
+    if want:
+        # chosen for strength (layers along the bending stress) rather than overhang and bed contact
+        try:
+            w = _norm_up(want)
+        except MfgError as e:
+            F.append(_finding("error", "parts.%s.print_up: %s" % (obj.Label, e)))
+            w = None
+        chosen = next((o for o in ori if o["up"] == w), None)
+        if chosen is not None:
+            if chosen is not best:
+                F.append(_finding("info", "print orientation set in project.json (parts.%s.print_up %s); by "
+                                  "overhang and bed contact alone the best would be to %s" % (
+                                      obj.Label, w, bed_face_words(best["up"]))))
+            best = chosen
+    out["metrics"]["orientation"] = best
+    F.append(_finding("info", "print with %s: overhang %.0f mm², bed contact %.0f mm², height %s mm" % (
+        bed_face_words(best["up"]), best["overhang_mm2"], best["contact_mm2"], fmt(best["height"], 1))))
+    if best["contact_mm2"] < 20:
+        F.append(_finding("warn", "little flat area on the bed in the best orientation — add a brim or a flat"))
+    if best["overhang_mm2"] > 0.05 * shape.Area:
+        F.append(_finding("warn", "%s mm² of overhang beyond 45° even in the best orientation — needs supports "
+                          "or a chamfer/teardrop redesign" % fmt(best["overhang_mm2"], 0)))
+    vol = (project.get("printer") or {}).get("volume") or PRINT_VOLUME.get(process)
+    size = sorted([bb.XLength, bb.YLength, bb.ZLength])
+    if vol and any(s > v for s, v in zip(size, sorted(vol))):
+        F.append(_finding("error", "part %s × %s × %s mm does not fit the build volume %s" % (
+            fmt(bb.XLength, 1), fmt(bb.YLength, 1), fmt(bb.ZLength, 1), " × ".join("%g" % v for v in vol))))
+    up = UPS[best["up"]]
+    for h in holes:
+        d = h["diameters"][0]
+        if d < (2.0 if process == "fdm" else 1.0):
+            F.append(_finding("warn", "hole Ø%s is below the reliable printable size — drill it out after "
+                              "printing" % fmt(d, 2), an._pt(h["at"])))
+        if abs(h["axis"].dot(up)) < 0.1 and max(h["diameters"]) > 6 and process == "fdm":
+            F.append(_finding("warn", "horizontal hole Ø%s in the print orientation: its top will sag — use a "
+                              "teardrop or flat-topped profile" % fmt(max(h["diameters"]), 1), an._pt(h["at"])))
+    for hf in hole_feats:
+        if hf.Threaded and process == "fdm":
+            F.append(_finding("warn", "%s is tapped into plastic (%s) — prefer heat-set inserts ('M3 insert') or "
+                              "a nut trap" % (hf.Label, hf.ThreadSize)))
+    _dfm_walls(ctx)
+
+
+def _dfm_walls(ctx):
+    """The thinnest wall against the process minimum (fdm, sla, cnc)."""
+    shape, process, minwall, out, F = ctx.shape, ctx.process, ctx.minwall, ctx.out, ctx.out["findings"]
+    t, where, n = wall_thickness(shape)
+    out["metrics"]["min_wall"] = t
+    if t is not None and t < minwall:
+        F.append(_finding("warn", "thinnest wall %s mm < %s mm for %s" % (fmt(t, 2), fmt(minwall, 2), process),
+                          an._pt(where)))
+    elif t is not None:
+        F.append(_finding("info", "thinnest wall %s mm (≥ %s ✓, %d samples)" % (fmt(t, 2), fmt(minwall, 2), n)))
+
+
+def dfm_milled(ctx):
+    """cnc: the walls, then sharp internal corners, tool access and setups, corner radii against pocket
+    depth, tilted faces and deep blind holes."""
+    _dfm_walls(ctx)
+    shape, holes, out, F = ctx.shape, ctx.holes, ctx.out, ctx.out["findings"]
+    bad = corner_problems(shape)
+    vertical = [c for c in bad if _axis_aligned(an._canon(c["dir"]))[0]]
+    angled = [c for c in bad if not _axis_aligned(an._canon(c["dir"]))[0]]
+    by_axis = {}
+    for c in vertical:
+        by_axis.setdefault(an._axis_name(an._canon(c["dir"])), []).append(c)
+    for ax, cs in by_axis.items():
+        F.append(_finding("warn", "%d sharp internal corner(s) along %s that an end mill cannot reach as a floor "
+                          "corner — add fillets ≥ 1 mm (ideally ≥ ⅓ of the pocket depth) or accept tool-radius "
+                          "corners on the drawing" % (len(cs), ax), an._pt(cs[0]["mid"])))
+    if angled:
+        F.append(_finding("warn", "%d sharp internal corner(s) at an angle to every machine axis — need a ball "
+                          "end mill, 4/5-axis machining or a fillet" % len(angled), an._pt(angled[0]["mid"])))
+    out["metrics"]["sharp_internal_corners"] = len(bad)
+    compound = 0
+    for f in shape.Faces:
+        if f.Surface.__class__.__name__ != "Plane":
+            continue
+        nv = _fn(f, f.CenterOfMass)
+        if not _axis_aligned(nv)[0] and min(abs(nv.x), abs(nv.y), abs(nv.z)) > 1e-6:
+            compound += 1                  # tilted to all three axes: not a side-milled wall
+    acc = machining_access(shape)
+    fd = acc["feature_dirs"]
+    out["metrics"].update(setups_estimate=max(1, len(fd)), feature_access=fd, outer_sides=acc["outer"])
+    F.append(_finding("info", "%s; outer faces from %d side(s) (facing and profiling)" % (
+        "features need access from %s" % " and ".join(fd) if fd else "no features beyond the outer faces",
+        len(acc["outer"]))))
+    if acc["unreachable"]:
+        F.append(_finding("info", "%d feature face(s) cannot be reached straight along any machine axis — check "
+                          "for undercuts (T-slots, dovetails, internal grooves) that need special cutters or "
+                          "a redesign" % acc["unreachable"]))
+    if acc["corners"]:
+        rmin = min(c["r"] for c in acc["corners"])
+        deep = [c for c in acc["corners"] if c["depth"] > 4 * 2 * c["r"] + 1e-6]
+        dmax = max(c["depth"] for c in acc["corners"] if abs(c["r"] - rmin) < 1e-6)
+        out["metrics"].update(min_corner_radius=rmin, max_tool_d=2 * rmin)
+        F.append(_finding("info", "internal corners R%s → end mill ≤ Ø%s%s" % (
+            _g(rmin), _g(2 * rmin), "" if deep else " (pocket depth %s ≤ 4 × Ø%s ✓)" % (_g(dmax), _g(2 * rmin)))))
+        by_r = {}
+        for c in deep:
+            by_r.setdefault(round(c["r"], 4), []).append(c)
+        for r, cs in sorted(by_r.items()):
+            dd = max(c["depth"] for c in cs)
+            F.append(_finding("warn", "%d internal corner(s) R%s on walls up to %s mm deep — deeper than 4 × the "
+                              "Ø%s end mill that fits them; use corner radii ≥ R%s (depth ÷ 8) or a shallower "
+                              "pocket" % (len(cs), _g(r), _g(dd), _g(2 * r), _g(math.ceil(dd / 8.0 * 10) / 10.0)),
+                              an._pt(cs[0]["at"])))
+    if acc["across_radii"]:
+        ar = acc["across_radii"]
+        F.append(_finding("info", "concave radii %s across the cutting direction (floor fillets, grooves, "
+                          "half-bores) → ball or bull-nose end mill, corner radius ≤ R%s" % (
+                              ", ".join("R%s" % _g(x) for x in ar), _g(ar[0]))))
+    if compound:
+        F.append(_finding("warn", "%d face(s) tilted to all three machine axes — need a 4/5-axis machine, an "
+                          "angled fixture or a redesign" % compound))
+    for h in holes:
+        if not h["through"] and h["depth"] > 10 * h["diameters"][0]:
+            F.append(_finding("warn", "blind hole Ø%s is %s deep (> 10 × D) — gun drilling or redesign" % (
+                fmt(h["diameters"][0], 2), fmt(h["depth"], 1)), an._pt(h["at"])))
+
+
+def dfm_turned(ctx):
+    """turning: how much is turned about one axis, bar stock, L/D, secondary operations, slender
+    sections and threads."""
+    obj, shape, out, F = ctx.obj, ctx.shape, ctx.out, ctx.out["findings"]
+    import drawing_support as ds
+    axis, apt, frac = ds.turned_axis(shape)
+    out["metrics"]["turned_fraction"] = frac
+    if axis is None or frac < 0.85:
+        F.append(_finding("error", "only %d %% of the surface is turned about one axis — this is a milled part"
+                          % round(100 * frac)))
+    else:
+        radii = [f.Surface.Radius for f in shape.Faces if f.Surface.__class__.__name__ == "Cylinder"
+                 and abs(abs(f.Surface.Axis.dot(axis)) - 1) < 1e-6 and not an._is_concave(f)]
+        # bar and L/D from the largest diameter of the whole part (a cone head, ball or bead can
+        # be larger than every cylinder); the slenderest section from the cylinders
+        rmax, length = turned_size(shape, axis, apt)
+        dmax, length = round(2 * rmax, 4), round(length, 4)
+        dmin = 2 * min(radii) if radii else 0
+        bar = standards.bar_for(dmax) if dmax else None
+        out["metrics"].update(length=length, max_d=dmax, min_d=dmin, bar_d=bar, cut_length=length + 3.0)
+        ratio = length / dmax if dmax else 0
+        F.append(_finding("info", "%s; finished length %s, cut length ≥ %s (L/D %s)" % (
+            stock_words(dmax, bar), _g(length, 1), _g(length + 3.0, 1), fmt(ratio, 1))))
+        if ratio > 6:
+            F.append(_finding("warn", "L/D %s > 6 — needs a tailstock and steady rest; consider shortening" % fmt(ratio, 1)))
+        elif ratio > 3:
+            F.append(_finding("info", "L/D %s > 3 — will need tailstock support" % fmt(ratio, 1)))
+        if frac < 0.999:
+            F.append(_finding("info", "non-turned features (cross holes, flats) need a secondary drilling/milling op"))
+        if dmin and dmin < 2:
+            F.append(_finding("warn", "Ø%s section is very slender for turning" % fmt(dmin, 2)))
+        threads = json.loads(getattr(obj, "FcThreads", "") or "[]")
+        for t in threads:
+            F.append(_finding("info", "external thread %s×%s-%s, %s long" % (
+                t["size"], t["pitch"], t["fit"], fmt(t["length"], 1))))
+
+
+def dfm_cut(ctx):
+    """laser, sheet: a bent part (fc.sheet_metal) gets the sheet-metal checks; anything else must be a
+    uniform plate, with holes no smaller than the thickness."""
+    obj, shape, process, sheet, holes = ctx.obj, ctx.shape, ctx.process, ctx.sheet, ctx.holes
+    out, F = ctx.out, ctx.out["findings"]
+    if sheet is not None and (sheet.get("bends") or process == "sheet"):
+        _dfm_sheet(obj, shape, sheet, process, out)
+        return
+    prof = flat_profile(shape)
+    out["metrics"]["thickness"] = prof["thickness"]
+    if not prof["uniform"]:
+        F.append(_finding("error", "not a uniform plate — pockets, steps or chamfers cannot be cut from sheet%s" % (
+            "; a bent part is built with fc.sheet_metal (flanges, bends, flat pattern)" if process == "sheet"
+            else "")))
+    else:
+        F.append(_finding("info", "cut from %s mm sheet, profile %s × %s mm" % (
+            fmt(prof["thickness"], 2), fmt(prof["size"][0], 1), fmt(prof["size"][1], 1))))
+    small = {}
+    for h in holes:
+        if h["diameters"][0] < prof["thickness"]:
+            small.setdefault(round(h["diameters"][0], 3), []).append(h)
+    for d, hs in sorted(small.items()):
+        F.append(_finding("warn", "%d× hole Ø%s smaller than the sheet thickness %s — may not cut cleanly in "
+                          "metal (fine in plastics/wood)" % (len(hs), fmt(d, 2), fmt(prof["thickness"], 2)),
+                          an._pt(hs[0]["at"])))
 
 
 def dfm_lines(res):
@@ -1117,12 +1155,9 @@ def dfm_lines(res):
 
 # ----------------------------------------------------------------- release
 
-RELEASE_FORMATS = {"fdm": ["3mf", "stl", "step"], "sla": ["3mf", "stl", "step"], "cnc": ["step"],
-                   "turning": ["step"], "laser": ["dxf", "svg", "step"], "sheet": ["dxf", "step"]}
-NEEDS_DRAWING = ("cnc", "turning", "laser", "sheet")
-PROCESS_NAME = {"fdm": "3D print (FDM)", "sla": "3D print (resin/SLA)", "cnc": "CNC milling", "turning": "CNC turning",
-                "laser": "laser / waterjet cutting", "sheet": "sheet metal"}
-GENERAL_TOL_PRINT = {"fdm": "±0.2 mm", "sla": "±0.1 mm"}
+def process_name(proc):
+    """The process as the release README and BOM name it (the id of an unknown process)."""
+    return processes.field(proc, "name") or proc
 
 
 def part_record(obj, process, project):
@@ -1314,20 +1349,14 @@ def _drawing_of(p):
 
 def _send_text(p, dwg, oriented):
     proc = p["process"]
-    if proc in ("fdm", "sla"):
-        s = "the 3MF (or STL) to the %sprint service — %s" % (
-            "resin " if proc == "sla" else "",
-            "already oriented for printing, place as imported" if oriented else "orientation below")
-        return s + ("; the PDF drawing for reference" if dwg else "")
-    s = {"cnc": "the STEP model", "turning": "the STEP model", "laser": "the DXF profile (1:1, mm)",
-         "sheet": "the DXF flat pattern and the STEP model"}.get(proc, "the files below")
+    send = processes.field(proc, "send") or {}
+    s = send.get("files") or "the files below"
+    if processes.family(proc) == "print":
+        s += " — " + ("already oriented for printing, place as imported" if oriented else "orientation below")
     if dwg:
-        s += {"cnc": " and the PDF drawing (the drawing governs tolerances and threads)",
-              "turning": " and the PDF drawing (the drawing governs diameters, fits and threads)"}.get(
-            proc, " and the PDF drawing")
-    if proc in ("laser", "sheet"):
-        s += "; state material and thickness"
-    if proc in NEEDS_DRAWING and not dwg:
+        s += send.get("drawing") or " and the PDF drawing"
+    s += send.get("note") or ""
+    if processes.field(proc, "needs_drawing") and not dwg:
         s += (" — ⚠ no drawing included: tolerances, threads and fits are not communicated (release with "
               "drawings=\"auto\" to include one)")
     return s
@@ -1360,7 +1389,7 @@ def write_release_docs(rel_dir, project, rev, parts, refs, checks, report_text, 
         w.writerow(["item", "part", "qty", "make/buy", "process", "material", "finish", "mass_g", "size_mm", "files",
                     "spec", "notes"])
         for i, p in enumerate(parts, 1):
-            w.writerow([i, p["part"], p["qty"], "make", PROCESS_NAME.get(p["process"], p["process"]), p["material"],
+            w.writerow([i, p["part"], p["qty"], "make", process_name(p["process"]), p["material"],
                         p["finish"], "%.1f" % p["mass_g"] if p.get("mass_g") else "", _size(p["size"]),
                         " ".join(os.path.basename(f) for f in files_of[p["part"]]), "",
                         "; ".join(p.get("notes") or [])])
@@ -1388,7 +1417,7 @@ def write_release_docs(rel_dir, project, rev, parts, refs, checks, report_text, 
     L += ["## Parts to make", "", "| # | Part | Qty | Process | Material | Finish | Files |", "|---|---|---|---|---|---|---|"]
     for i, p in enumerate(parts, 1):
         L.append("| %d | %s | %d | %s | %s | %s | %s |" % (
-            i, p["part"], p["qty"], PROCESS_NAME.get(p["process"], p["process"]), p["material"] or "—",
+            i, p["part"], p["qty"], process_name(p["process"]), p["material"] or "—",
             p["finish"] or "—", ", ".join("`%s`" % os.path.relpath(f, rel_dir) for f in files_of[p["part"]])))
     gt = (project.get("drawing") or {}).get("general_tolerance", "ISO 2768-m")
     for p in parts:
@@ -1397,7 +1426,7 @@ def write_release_docs(rel_dir, project, rev, parts, refs, checks, report_text, 
         oriented = next((e.get("oriented") for e in p.get("exports") or [] if e.get("oriented")), None)
         dfm = p.get("dfm") or {}
         m = dfm.get("metrics") or {}
-        L += ["", "### %s — %s" % (p["part"], PROCESS_NAME.get(proc, proc)), ""]
+        L += ["", "### %s — %s" % (p["part"], process_name(proc)), ""]
         L.append("- **Send:** %s." % _send_text(p, dwg, oriented))
         mass = ""
         if p.get("mass_g"):
@@ -1406,7 +1435,7 @@ def write_release_docs(rel_dir, project, rev, parts, refs, checks, report_text, 
             _size(p["size"]), mass, p["material"] or "—", p["qty"]))
         if p.get("density_note"):
             L.append("- ⚠ %s." % p["density_note"])
-        ori = m.get("orientation") if proc in ("fdm", "sla") else None
+        ori = m.get("orientation") if processes.family(proc) == "print" else None
         if ori or oriented:
             up = oriented or ori["up"]
             face = "%sthe face that points %s in the model goes down on the bed" % (
@@ -1420,7 +1449,7 @@ def write_release_docs(rel_dir, project, rev, parts, refs, checks, report_text, 
                 L.append("- Print orientation: %s. The 3MF/STL are in model orientation — rotate them before "
                          "slicing." % (face[0].upper() + face[1:]))
         sm = p.get("sheet") if proc == "sheet" else None
-        if proc in ("laser", "sheet"):
+        if processes.family(proc) == "sheet":
             t = (sm or {}).get("thickness") or m.get("thickness") or min(p["size"])
             L.append("- Material thickness: %s mm." % _g(t))
         if sm:
@@ -1446,15 +1475,16 @@ def write_release_docs(rel_dir, project, rev, parts, refs, checks, report_text, 
             L.append("- Fits: " + "; ".join(p["fits"]) + ".")
         if p["threads"]:
             L.append("- External threads: " + "; ".join(p["threads"]) + ".")
-        if proc in NEEDS_DRAWING:
+        if processes.field(proc, "needs_drawing"):
             L.append("- General tolerances %s%s." % (gt, " unless stated on the drawing" if dwg else ""))
-        if proc in GENERAL_TOL_PRINT:
+        if processes.family(proc) == "print":
             L.append("- General tolerance: typ. %s (%s)%s." % (
-                GENERAL_TOL_PRINT[proc], proc.upper(), " unless stated on the drawing" if dwg else ""))
+                processes.field(proc, "general_tolerance"), proc.upper(),
+                " unless stated on the drawing" if dwg else ""))
             if (p.get("hole_compensation") or 0) > 0:
                 L.append("- Holes are modelled %s mm larger in diameter to compensate for printing (in the 3MF/STL "
                          "and the STEP) — print as modelled, no further hole compensation." % _g(p["hole_compensation"]))
-        if (p.get("hole_compensation") or 0) > 0 and proc not in GENERAL_TOL_PRINT:
+        if (p.get("hole_compensation") or 0) > 0 and processes.family(proc) != "print":
             warn = print_comp_text(p["hole_compensation"], proc, p["part"], built_process(project, p["part"]))
             L.append("- ⚠ The %s." % warn.replace("holes are modelled", "holes in the exported files are modelled", 1))
         if p["finish"]:
@@ -1502,11 +1532,12 @@ def write_release_docs(rel_dir, project, rev, parts, refs, checks, report_text, 
             chk = e.get("check") or ""
             if e.get("oriented") and "oriented for printing" not in chk:
                 chk += "; oriented for printing (model %s up)" % e["oriented"]
-            if comp > 0 and (e.get("format") in ("step", "iges", "brep") or p["process"] not in GENERAL_TOL_PRINT):
+            printed = processes.family(p["process"]) == "print"
+            if comp > 0 and (e.get("format") in ("step", "iges", "brep") or not printed):
                 chk += "; holes include +%s print compensation" % _g(comp)
-                if p["process"] not in GENERAL_TOL_PRINT:
+                if not printed:
                     chk += " ⚠ rebuild with compensation 0 before %s" % (
-                        "cutting" if p["process"] in ("laser", "sheet") else "machining")
+                        "cutting" if processes.family(p["process"]) == "sheet" else "machining")
             rows.append("| `%s` | %s | %s | %s |" % (os.path.relpath(path, rel_dir), e.get("format", ""),
                                                     "✓" if e.get("ok") else "✗", chk.replace("|", "/")))
         dwg = _drawing_of(p)

@@ -13,6 +13,8 @@ part or material actually used.
 """
 import re
 
+import processes
+
 SIZES = ["M1.6", "M2", "M2.5", "M3", "M4", "M5", "M6", "M8", "M10", "M12", "M14", "M16", "M20", "M24"]
 
 # ISO 261/262 coarse pitch; common fine pitches
@@ -205,7 +207,8 @@ _CLASS_HELP = ("write a tolerance class as a letter and an IT grade, e.g. 'k6', 
                "'H7/g6'; general tolerances: 'ISO 2768-m'" % (HOLE_CLASSES, SHAFT_CLASSES))
 
 # Minimum wall check_manufacturing applies per process (mm); project.json dfm.min_wall_mm overrides it.
-MIN_WALL = {"fdm": 1.2, "sla": 0.8, "cnc": 0.8, "turning": 0.8, "laser": 0.0, "sheet": 0.0}
+# From the process registry (processes.py), like PROCESS_RULES and CAPABILITY.
+MIN_WALL = processes.table("min_wall")
 
 # ISO 2768-1 general tolerances (linear sizes without an individual tolerance), ± mm per class.
 # Bands: 0.5–3, >3–6, >6–30, >30–120, >120–400, >400–1000, >1000–2000, >2000–4000 (None = not defined)
@@ -246,68 +249,8 @@ _BRG_OD = [(18, -8), (30, -9), (50, -11), (80, -13), (120, -15)]
 # ISO 492 normal class: ring width deviation (upper 0, lower µm) by bore d (upper bound); stack-ups use it
 _BRG_WIDTH = [(2.5, -40), (50, -120), (80, -150), (120, -200)]
 
-PROCESS_RULES = {
-    "fdm": ["holes print 0.1–0.3 mm undersize: fc.holes enlarges clearance and plain Ø holes of fdm parts by "
-            "project.json dfm.hole_compensation_mm (create_project sets 0.2; the build warns when it is missing) "
-            "— don't add it again by hand (rule)",
-            "sliding fit ≈ 0.3–0.4 mm diametral clearance; press fit ≈ 0.05–0.1 interference (rule, test-print)",
-            "min wall ≥ %g mm (≈ 3 perimeters at 0.4–0.45 mm) — check_manufacturing warns below %g mm, or "
-            "below project.json dfm.min_wall_mm when set; 2 mm+ around screw bosses and inserts (rule)"
-            % (MIN_WALL["fdm"], MIN_WALL["fdm"]),
-            "overhangs ≤ 45° unsupported; horizontal holes > Ø6 need a teardrop or flat top (rule)",
-            "tapped threads in plastic are weak: prefer heat-set inserts or nut traps (rule)",
-            "general tolerance ≈ ±0.2 mm; test-print critical fits (rule)"],
-    "sla": ["holes print ~0.05–0.1 undersize: fc.holes enlarges clearance and plain Ø holes of sla parts by "
-            "project.json dfm.hole_compensation_mm (create_project sets 0.1; the build warns when it is missing) "
-            "— don't add it again by hand (rule)",
-            "min wall ≥ %g mm — check_manufacturing warns below %g mm, or below project.json dfm.min_wall_mm "
-            "when set; ≥ 1 mm for large unsupported walls (rule)" % (MIN_WALL["sla"], MIN_WALL["sla"]),
-            "general tolerance ≈ ±0.1 mm (rule)"],
-    "cnc": ["internal corner radius ≥ tool radius; vertical internal corners cannot be sharp (rule)",
-            "pocket depth ≤ 4 × tool diameter: an R3 corner allows an Ø6 end mill → pocket ≤ 24 deep (rule)",
-            "min wall ≥ %g mm in metal — check_manufacturing warns below %g mm, or below project.json "
-            "dfm.min_wall_mm when set; thicker in plastics (rule)" % (MIN_WALL["cnc"], MIN_WALL["cnc"]),
-            "untoleranced sizes follow the general tolerance, usually ISO 2768-m: ±0.1 up to 6 mm, ±0.2 6–30, "
-            "±0.3 30–120, ±0.5 120–400 (lookup_standard tolerance='m' with d)",
-            "use ISO 286 fits for bearing/pin seats (lookup_standard fit='H7/g6' or a single class 'k6' with d)"],
-    "turning": ["length/diameter ≤ 3 held in the chuck alone; ≤ 6 with a tailstock centre; longer needs a "
-                "steady rest — or shorten / split the part (rule)",
-                "internal corners (shoulders) get the tool nose radius 0.2–0.8 mm: model a radius ≥ R0.4, or an "
-                "undercut where a mating part must seat against the shoulder (rule)",
-                "thread relief / undercut ≥ 1.5 × pitch long (≈ DIN 76) where an external thread runs up to a "
-                "shoulder; chamfer the thread start (rule)",
-                "chamfer both ends and the outer edge of every step (0.3–0.5 × 45° typical) (rule)",
-                "bar stock = next standard bar ≥ finished OD + ~1 mm (e.g. Ø18 bar for Ø16 OD — "
-                "lookup via bar_for); cut length ≥ finished length + 3 mm for facing and parting off (rule)",
-                "cross holes, flats, slots and keyways are secondary drilling/milling operations — keep them few "
-                "(rule)",
-                "fits only where needed (bearing seat k6/j6, sliding h6/g6); all else to the general tolerance "
-                "(rule)"],
-    "laser": ["kerf ≈ 0.1–0.2 mm: the cutter offsets the path — draw nominal sizes; adjust only press-fit tabs "
-              "and slots (rule)",
-              "min hole Ø ≥ material thickness in metal (≥ 0.5 × t in plastics/wood) (rule)",
-              "hole edge distance ≥ 1–1.5 × thickness from any edge or other hole (rule)",
-              "webs, tabs and slots ≥ material thickness wide (rule)",
-              "inside corners come out with the beam radius: add a small relief or radius (≥ 0.5 mm) where a "
-              "mating part needs the corner (rule)",
-              "flat blanks only: every feature goes through the full thickness — no pockets, steps or edge "
-              "chamfers (rule)",
-              "state material and thickness with the order — the DXF (1:1, mm) carries only the outline (rule)"],
-    "sheet": ["bent parts: build them with fc.sheet_metal — base outline = the outside footprint, flange lengths "
-              "outside dimensions — so the folded STEP and the flat-pattern DXF come from the same numbers (rule)",
-              "inside bend radius ≥ material thickness (≈ 1 × t for mild steel and 5052 aluminium; 6061-T6 cracks — "
-              "use ≥ 2–3 × t or 5052); one radius for every bend keeps it to one punch (rule)",
-              "K-factor (where the neutral axis lies in the bend) ≈ 0.33 for air bending (0.3–0.45): bend allowance "
-              "BA = π/180 · angle · (r + K·t) sets the flat length — confirm the shop's K or bend deduction when the "
-              "flat size matters (rule)",
-              "flange length (outside) ≥ 3 × t + r: the die needs a flat of ≥ 2 × t beyond the bend (rule)",
-              "holes ≥ t in diameter; hole edge ≥ 2 × t + r from a bend line, or the hole distorts when bent (rule)",
-              "a bend that ends inside an edge (a flange narrower than its edge) needs a relief slot ≥ t wide running "
-              "past the bend (relief= in fc.sheet_metal); flanges that meet at a corner need inset + relief (rule)",
-              "hole and outline edge distance ≥ 1–1.5 × t; tabs and slots ≥ t wide (rule)",
-              "release ships the flat-pattern DXF (outline and holes on layer CUT, bend lines with angle, direction "
-              "and inside radius on layer BEND), the folded STEP and the drawing; state material and thickness (rule)"],
-}
+PROCESS_RULES = processes.table("rules")       # lookup_standard(process=…)
+
 
 # Densities (g/cm³) by material name, lower case. material_density() matches a key
 # that appears in the material name as a whole word/token ('pla' is not in 'plastic');
@@ -838,31 +781,8 @@ RA_SERIES = [0.012, 0.025, 0.05, 0.1, 0.2, 0.4, 0.8, 1.6, 3.2, 6.3, 12.5, 25, 50
 FIT_RA = [(6, 0.8), (7, 1.6), (8, 3.2)]
 
 # What each process holds (rule, typical job-shop values; shops differ, and project.json dfm.capability
-# overrides them): per kind, (smallest at standard price, smallest with a price premium, the operation
-# needed below that, or None when the process cannot). linear: ± mm · position: zone ⌀ mm ·
-# form, orientation: mm per 100 mm · runout: mm · it: ISO 286 grade · ra: µm.
-CAPABILITY = {
-    "cnc": {"linear": (0.05, 0.01, "grinding or jig boring"), "position": (0.1, 0.025, "jig boring and CMM "
-            "inspection"), "form": (0.05, 0.01, "grinding or lapping"), "orientation": (0.05, 0.01, "grinding"),
-            "runout": (0.05, 0.01, "grinding"), "it": (8, 6, "honing or grinding"),
-            "ra": (3.2, 0.8, "grinding or lapping")},
-    "turning": {"linear": (0.05, 0.01, "grinding"), "position": (0.1, 0.025, "jig boring"),
-                "form": (0.02, 0.005, "grinding"), "orientation": (0.05, 0.01, "grinding"),
-                "runout": (0.03, 0.01, "grinding between centres"), "it": (8, 6, "grinding"),
-                "ra": (1.6, 0.4, "grinding or polishing")},
-    "fdm": {"linear": (0.2, 0.1, None), "position": (0.4, 0.2, None), "form": (0.3, 0.15, None),
-            "orientation": (0.3, 0.15, None), "runout": (0.3, 0.15, None), "it": (14, 12, None),
-            "ra": (25, 12.5, None)},
-    "sla": {"linear": (0.1, 0.05, None), "position": (0.2, 0.1, None), "form": (0.15, 0.08, None),
-            "orientation": (0.15, 0.08, None), "runout": (0.15, 0.08, None), "it": (12, 11, None),
-            "ra": (3.2, 1.6, None)},
-    "laser": {"linear": (0.1, 0.05, None), "position": (0.2, 0.1, None), "form": (0.5, 0.2, None),
-              "orientation": (0.5, 0.2, None), "runout": (0.5, 0.2, None), "it": (12, 11, None),
-              "ra": (12.5, 3.2, None)},
-    "sheet": {"linear": (0.2, 0.1, None), "position": (0.4, 0.2, None), "form": (0.5, 0.3, None),
-              "orientation": (0.5, 0.3, None), "runout": (0.5, 0.3, None), "it": (13, 12, None),
-              "ra": (3.2, 1.6, None)},
-}
+# overrides them): processes.py documents the table.
+CAPABILITY = processes.table("capability")
 CAPABILITY_KINDS = ("linear", "position", "form", "orientation", "runout", "it", "ra")
 
 

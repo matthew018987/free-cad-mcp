@@ -19,6 +19,7 @@ import re
 import analysis as an
 import fclib as fc
 import manufacture as mf
+import processes
 import tolerancing as tl
 
 FILE = tl.SCHEME_FILE
@@ -248,7 +249,7 @@ def _status(findings):
 
 def _process(project, label):
     cfg = (project.get("parts") or {}).get(label) or {}
-    return mf.norm_process(cfg.get("process") or project.get("process") or "fdm")
+    return mf.norm_process(cfg.get("process") or project.get("process") or processes.DEFAULT)
 
 
 def resolve(doc, project, scheme):

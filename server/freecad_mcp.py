@@ -72,6 +72,7 @@ WORKER = os.path.join(HERE, "worker.py")
 DRAWING_WORKER = os.path.join(HERE, "drawing_worker.py")
 sys.path.insert(0, HERE)            # -I leaves the script directory off sys.path
 import fileutil  # noqa: E402
+import processes  # noqa: E402
 import standards  # noqa: E402
 import tolerancing  # noqa: E402
 import viewer as vw  # noqa: E402
@@ -81,14 +82,8 @@ BINARY_EXT = {".step", ".stp", ".iges", ".igs", ".stl", ".obj", ".3mf", ".pdf", 
               ".dxf", ".fcstd"}
 MAX_BINARY = 50 * 1024 * 1024
 
-MATERIALS = {
-    "fdm":   {"name": "PETG", "density_g_cm3": 1.27},
-    "sla":   {"name": "Standard resin", "density_g_cm3": 1.15},
-    "cnc":   {"name": "Aluminium 6061-T6", "density_g_cm3": 2.70},
-    "turning": {"name": "Stainless steel 303", "density_g_cm3": 8.0},
-    "laser": {"name": "Acrylic (PMMA)", "density_g_cm3": 1.19},
-    "sheet": {"name": "Mild steel", "density_g_cm3": 7.85},
-}
+# default material per process: {"name", "density_g_cm3"} (processes.py)
+MATERIALS = processes.table("material")
 
 NOISE = re.compile(r"(Looking for thread definitions|3Dconnexion|^\s*\(\d+ %\)|Recompute\.\.\.|"
                    r"Importing project files|Postprocessing|^FreeCAD \d|\(C\) 20\d\d|LGPL|"
@@ -1000,15 +995,12 @@ PARAMS_SHEET = {
     "hole_pitch": _ph(20), "hole_offset": _ph(10, "placeholder — base holes at x = −hole_offset"),
     "flange_hole_z": _ph(18, "placeholder — hole edge ≥ 2 × thickness + radius from the bend line"),
 }
+# starter models a process's create_project template names (processes.py template.scaffold)
+STARTERS = {"part": (MODEL_PART, PARAMS_DEFAULT), "cnc": (MODEL_CNC, PARAMS_CNC),
+            "turned": (MODEL_TURNED, PARAMS_TURNED), "plate": (MODEL_PLATE, PARAMS_PLATE),
+            "sheet": (MODEL_SHEET, PARAMS_SHEET)}
 # part template per process: (model.py, params.json, what it is)
-SCAFFOLDS = {"fdm": (MODEL_PART, PARAMS_DEFAULT, "a plate with M3 clearance holes"),
-             "sla": (MODEL_PART, PARAMS_DEFAULT, "a plate with M3 clearance holes"),
-             "cnc": (MODEL_CNC, PARAMS_CNC, "a block with an R3-cornered pocket and M4 tapped holes"),
-             "turning": (MODEL_TURNED, PARAMS_TURNED, "a turned collar + shaft (fc.turned) with chamfered ends"),
-             "laser": (MODEL_PLATE, PARAMS_PLATE, "a uniform 3 mm plate with M4 clearance holes"),
-             "sheet": (MODEL_SHEET, PARAMS_SHEET, "a 2 mm bent L bracket (fc.sheet_metal: base + one 90° flange) "
-                                                  "with M4 clearance holes")}
-HOLE_COMPENSATION = {"fdm": 0.2, "sla": 0.1}
+SCAFFOLDS = {pid: STARTERS[t["scaffold"]] + (t["summary"],) for pid, t in processes.table("template").items()}
 
 
 def project_material(process, name=None, density=None):
@@ -1048,10 +1040,11 @@ def t_create_project(args):
     template = (args.get("template") or "part").lower()
     if template not in ("part", "assembly", "empty"):
         raise ToolError("template must be part | assembly | empty")
-    process = (args.get("process") or "fdm").lower()
+    process = (args.get("process") or processes.DEFAULT).lower()
     if process not in MATERIALS:
         raise ToolError("process must be one of %s" % " | ".join(sorted(MATERIALS)))
     material, density_note, part_density = project_material(process, args.get("material"), args.get("density_g_cm3"))
+    tpl, comp = processes.field(process, "template"), processes.hole_compensation(process)
     for d in ("refs", "build", "out"):
         os.makedirs(os.path.join(pdir, d), exist_ok=True)
     label = re.sub(r"[^A-Za-z0-9 ]+", " ", name).title().replace(" ", "") or "Part"
@@ -1065,17 +1058,17 @@ def t_create_project(args):
         label += "Part"           # a feature with the body's name would be renamed '<name>001'
     project = {
         "name": name, "description": desc, "units": "mm", "process": process, "material": material,
-        "clearance": {"default_min_mm": 0.3 if process in ("fdm", "sla") else 0.1},
+        "clearance": {"default_min_mm": tpl["clearance_mm"]},
         "drawing": {"standard": "ISO", "projection": "first-angle", "general_tolerance": "ISO 2768-m",
                     "paper": "auto"},
         "title_block": {"author": "", "company": "", "drawing_number": ""},
-        "exports": ["step", "3mf"] if process in ("fdm", "sla") else ["step"],
+        "exports": list(tpl["exports"]),
         "parts": {} if template == "empty" else {label: dict({"process": process, "material": material["name"],
                                                               "finish": "", "qty": 1}, **part_density)},
     }
-    if process in HOLE_COMPENSATION:
+    if comp is not None:
         # diametral, added by fc.holes to clearance and plain holes of fdm/sla parts (not tapped/insert/fit holes)
-        project["dfm"] = {"hole_compensation_mm": HOLE_COMPENSATION[process]}
+        project["dfm"] = {"hole_compensation_mm": comp}
     files = {
         "project.json": json.dumps(project, indent=2) + "\n",
         "params.json": json.dumps(params, indent=2) + "\n",
@@ -1094,11 +1087,11 @@ def t_create_project(args):
         lines.append("Body label: \"%s\" — project.json \"parts\" uses this label as its key (process, material, "
                      "finish, qty). If you rename the body in model.py, rename the key too: release stops on "
                      "parts keys that match no object." % label)
-    if process in HOLE_COMPENSATION:
+    if comp is not None:
         lines.append("Hole compensation: project.json dfm.hole_compensation_mm = %g — fc.holes enlarges clearance "
                      "and plain holes by this (diametral) so they print true; tapped, insert and fit holes are not "
                      "changed. Pass compensation=0 (or a number) to fc.holes to override one feature."
-                     % HOLE_COMPENSATION[process])
+                     % comp)
     lines.append("Next: fill requirements.md and params.json from the brief and datasheets, record each part's "
                  "process/material/finish/qty in project.json \"parts\", edit model.py, then build(project=%r)."
                  % name)
@@ -1536,9 +1529,9 @@ def t_lookup_standard(args):
         if args.get("surface") is not None:
             out.append(tolerancing.surface_report(args["surface"]))
         if args.get("process"):
-            rules = standards.PROCESS_RULES.get(args["process"].lower())
+            rules = processes.field(args["process"].lower(), "rules")
             if not rules:
-                raise ToolError("process must be one of %s" % ", ".join(sorted(standards.PROCESS_RULES)))
+                raise ToolError("process must be one of %s" % ", ".join(sorted(processes.IDS)))
             out.append("%s design rules\n%s" % (args["process"].upper(), "\n".join("  - " + r for r in rules)))
     except (ValueError, KeyError) as e:
         raise ToolError(str(e.args[0] if e.args else e))
@@ -1555,7 +1548,7 @@ def t_lookup_standard(args):
                 "sizes: %s · hole classes %s · shaft classes %s · up to 250 mm\n"
                 "bearings: %s\nprocesses: %s" % (" ".join(standards.SIZES), standards.HOLE_CLASSES,
                                                  standards.SHAFT_CLASSES, standards.BEARING_RANGES,
-                                                 ", ".join(sorted(standards.PROCESS_RULES))))
+                                                 ", ".join(sorted(processes.IDS))))
     return "\n\n".join(out)
 
 
@@ -2006,11 +1999,6 @@ def t_check_manufacturing(args, request_id=None):
                       return_image=False)
 
 
-PROCESS_LABEL = {"fdm": "3D print (FDM)", "sla": "3D print (SLA)", "cnc": "CNC milling", "turning": "CNC turning",
-                 "laser": "laser/waterjet", "sheet": "sheet metal"}
-NEEDS_DRAWING = ("cnc", "turning", "laser", "sheet")
-
-
 def _safe_part(label):
     """manufacture._safe: the per-part folder name inside a release."""
     return "".join(c if c.isalnum() or c in "-_" else "_" for c in label).strip("_") or "part"
@@ -2154,7 +2142,7 @@ def _release_drawings(pdir, proj, data, rev, mode, parts, rel, tmpd, request_id,
     drawing spec (K1: options, material, finish, title block …). A sheet whose saved create
     ops failed stops the release unless allow_failed_ops. Ships the PDF only. Returns
     (summary lines, preview PNG paths)."""
-    need = [p for p in parts if p["process"] in NEEDS_DRAWING or mode == "all"]
+    need = [p for p in parts if processes.field(p["process"], "needs_drawing") or mode == "all"]
     if not need or mode == "none":
         return [], []
     ddir = os.path.join(pdir, "drawings")
@@ -2440,7 +2428,8 @@ def t_release(args, request_id=None):
         lines.append("  " + where)
     lines += dlines
     for p in parts:
-        lines.append("  %-16s %-22s qty %-3d %s" % (p["part"], PROCESS_LABEL.get(p["process"], p["process"]), p["qty"],
+        label = processes.field(p["process"], "label") or p["process"]
+        lines.append("  %-16s %-22s qty %-3d %s" % (p["part"], label, p["qty"],
                                                     ", ".join(os.path.basename(f) for f in p["files"])))
         for f in (p.get("dfm") or {}).get("findings", []):
             if f.get("severity") == "warn":
@@ -2515,7 +2504,8 @@ TOOLS = [
                                      "part joined to it by named frames (fc.assembly, fc.ground, fc.joint). "
                                      "Default part."},
          "description": {"type": "string"},
-         "process": {"type": "string", "enum": sorted(MATERIALS), "description": "Manufacturing process. Default fdm."},
+         "process": {"type": "string", "enum": sorted(processes.IDS),
+                     "description": "Manufacturing process. Default fdm."},
          "material": {"type": "string", "description": "Material name (default per process). Its density comes "
                                                         "from the material table (e.g. '5052 aluminium', '1045 "
                                                         "steel'); an unknown name keeps the process default, "
@@ -2700,8 +2690,8 @@ TOOLS = [
                     "size (without d: the whole table). bearing='608' → deep-groove ball bearing bore d, outer D, "
                     "width B, chamfer r_s min, seat fits. fastener='ISO4762 M3x10' | 'ISO4032 M3' | 'ISO7089 M3' → "
                     "the screw / nut / washer fc.fasteners models. "
-                    "process='fdm'|'sla'|'cnc'|'turning'|'laser'|'sheet' → design rules. Several keys can be "
-                    "combined in one call.",
+                    "process=%s → design rules. Several keys can be "
+                    "combined in one call." % "|".join("'%s'" % p for p in processes.IDS),
      "inputSchema": _obj({"size": {"type": "string", "description": "Metric thread size, e.g. 'M3'."},
                           "material": {"type": "string", "description": "Material name → E, ν, yield, density "
                                        "(the values analyze uses), e.g. 'PETG', '6061-T6'."},
@@ -2726,7 +2716,7 @@ TOOLS = [
                                     "description": "With joint: clearance holes in both parts, or one part "
                                                    "tapped (default: both shown)."},
                           "surface": {"type": "string", "description": "'Ra 0.8', 'Rz 6.3' or a process name."},
-                          "process": {"type": "string", "enum": ["fdm", "sla", "cnc", "turning", "laser", "sheet"]}})},
+                          "process": {"type": "string", "enum": list(processes.IDS)}})},
     {"name": "export", "handler": t_export, "wants_request_id": True,
      "description": "Export parts for manufacturing and verify every file: step/iges (named; re-imported and "
                     "volume-checked), stl/3mf/obj (watertight check, volume deviation, tolerance in mm), brep, "
@@ -2797,7 +2787,7 @@ TOOLS = [
          "notes": {"type": "array", "items": {"type": "string"}, "description": "Extra notes (added after the "
                                                                                 "standard ones, kept as written)."},
          "finish": {"type": "string"}, "material": {"type": "string"},
-         "process": {"type": "string", "enum": ["fdm", "sla", "cnc", "turning", "laser", "sheet"],
+         "process": {"type": "string", "enum": list(processes.IDS),
                      "description": "Default project.json parts.<Part>.process, else the project process."},
          "title_fields": {"type": "object", "description": "Title block overrides: title, creator, drawing_number, …"},
          "drawing_number": {"type": "string"}, "revision": {"type": "string"},
@@ -2890,7 +2880,7 @@ TOOLS = [
                     "part: ready / review warnings / not manufacturable.",
      "inputSchema": _obj({"doc": _DOC, "project": _PROJECT,
                           "objects": {"type": "array", "items": {"type": "string"}},
-                          "process": {"type": "string", "enum": ["fdm", "sla", "cnc", "turning", "laser", "sheet"]},
+                          "process": {"type": "string", "enum": list(processes.IDS)},
                           "timeout": {"type": "integer"}})},
     {"name": "release", "handler": t_release, "wants_request_id": True,
      "description": "Make the supplier package in one step. Rebuilds model.py and stops if the build has errors, "
@@ -2905,7 +2895,7 @@ TOOLS = [
                     "Use the allow_* overrides only with the user's explicit OK.",
      "inputSchema": _obj({"project": _PROJECT,
                           "parts": {"type": "array", "items": {"type": "string"}},
-                          "process": {"type": "string", "enum": ["fdm", "sla", "cnc", "turning", "laser", "sheet"],
+                          "process": {"type": "string", "enum": list(processes.IDS),
                                       "description": "Process for every part (else project.json)."},
                           "processes": {"type": "object", "description": "Per part, e.g. {\"Bracket\": \"cnc\"}."},
                           "qty": {"type": "object", "description": "Per part quantities, e.g. {\"Bracket\": 4}."},

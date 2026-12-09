@@ -22,6 +22,7 @@ import FreeCAD as App
 import Part
 import Sketcher
 
+import processes
 import standards
 
 Vector = App.Vector
@@ -1397,14 +1398,10 @@ def _parse_spec(spec):
     return out
 
 
-def _norm_process(p):
-    from manufacture import norm_process        # lazy: manufacture imports analysis
-    return norm_process(p)
-
-
 def _body_process(bd):
     pj = _project()
-    return _norm_process(((pj.get("parts") or {}).get(bd.Label) or {}).get("process") or pj.get("process") or "fdm")
+    return processes.resolve(((pj.get("parts") or {}).get(bd.Label) or {}).get("process") or pj.get("process")
+                             or processes.DEFAULT)
 
 
 def _hole_comp(bd, compensation):
@@ -1416,7 +1413,7 @@ def _hole_comp(bd, compensation):
             return float(compensation)
         except (TypeError, ValueError):
             raise FcError("holes(): compensation must be a number of mm (diametral), got %r" % (compensation,))
-    if _body_process(bd) not in ("fdm", "sla"):
+    if processes.family(_body_process(bd)) != "print":
         return 0.0
     v = (_project().get("dfm") or {}).get("hole_compensation_mm")
     if v is None:
@@ -1426,9 +1423,6 @@ def _hole_comp(bd, compensation):
     except (TypeError, ValueError):
         warn("project.json dfm.hole_compensation_mm is not a number — holes are not compensated")
         return 0.0
-
-
-_TYPICAL_COMP = {"fdm": 0.2, "sla": 0.1}
 
 
 def _warn_uncompensated(bd, kind, n):
@@ -1442,8 +1436,8 @@ def _warn_uncompensated(bd, kind, n):
     total = rec["clearance"] + rec["plain"]
     msg = ("%s is %s but project.json has no dfm.hole_compensation_mm — its %s %s NOT compensated and will print "
            "undersize; set %g (typical %s) or 0 to confirm none" % (
-               bd.Label, proc, " and ".join(bits), "is" if total == 1 else "are", _TYPICAL_COMP.get(proc, 0.2),
-               proc.upper()))
+               bd.Label, proc, " and ".join(bits), "is" if total == 1 else "are",
+               processes.hole_compensation(proc) or 0.2, proc.upper()))
     if rec["idx"] is None:
         rec["idx"] = len(_ctx.warnings)
         _ctx.warnings.append(msg)
