@@ -52,6 +52,7 @@ import fea  # noqa: E402
 import fclib as fc  # noqa: E402
 import fileutil  # noqa: E402
 import manufacture as mf  # noqa: E402
+import processes  # noqa: E402
 import render as rd  # noqa: E402
 import scene as sc  # noqa: E402
 import scheme as sch  # noqa: E402
@@ -2016,7 +2017,7 @@ def part_process(project, label, override=None):
     if override:
         return mf.norm_process(override)
     cfg = (project.get("parts") or {}).get(label) or {}
-    return mf.norm_process(cfg.get("process") or project.get("process") or "fdm")
+    return mf.norm_process(cfg.get("process") or project.get("process") or processes.DEFAULT)
 
 
 def op_dfm(args):
@@ -2082,8 +2083,9 @@ def op_release_prepare(args):
         pdir_ = os.path.join(rel, mf._safe(o.Label))
         # prints: meshes turned so the DFM's best orientation is +Z, sitting on z = 0
         up = ((rec["dfm"].get("metrics") or {}).get("orientation") or {}).get("up") \
-            if rec["process"] in ("fdm", "sla") else None
-        er = mf.export_parts(doc, [o], mf.RELEASE_FORMATS.get(rec["process"], ["step"]), pdir_, print_up=up)
+            if processes.family(rec["process"]) == "print" else None
+        er = mf.export_parts(doc, [o], processes.field(rec["process"], "release_formats", ["step"]), pdir_,
+                             print_up=up)
         rec["files"] = [r["path"] for r in er if os.path.isfile(r["path"])]
         rec["exports"] = [{"file": os.path.basename(r["path"]), "format": r["format"], "ok": r["ok"],
                            "check": r["check"], "oriented": r.get("oriented")} for r in er]

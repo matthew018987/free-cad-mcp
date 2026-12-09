@@ -200,6 +200,7 @@ server/                  the MCP server and the FreeCAD workers
   manufacture.py         exports, DFM checks, release package
   drawing_worker.py      TechDraw drawings (in the FreeCAD GUI process)
   fea.py                 FEA: gmsh mesh, CalculiX solve, results
+  processes.py           process registry: one entry per process (stdlib)
   standards.py           ISO tables
   tolerancing.py         GD&T rules and symbols, tolerance stack-ups, inspection list (stdlib)
   scheme.py              tolerances.json resolved against the build
